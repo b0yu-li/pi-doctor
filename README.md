@@ -16,17 +16,21 @@ LLM coding agents suffer from silent context degradation:
 
 ## Install
 
-Install as a Pi package extension:
+Install as a Pi package from GitHub:
 
 ```bash
-pi install ~/projects/pi-doctor
+pi install https://github.com/b0yu-li/pi-doctor
 ```
 
-Or run standalone CLI directly:
+Or run the standalone CLI directly:
 
 ```bash
-node ~/projects/pi-doctor/bin/pi-doctor.js
+git clone https://github.com/b0yu-li/pi-doctor.git
+node pi-doctor/bin/pi-doctor.js
 ```
+
+> **Passive by design:** pi-doctor registers only the `/doctor` slash command.
+> It adds no tools, hooks, or event listeners — nothing runs until you invoke it.
 
 ## Slash Commands in Pi
 

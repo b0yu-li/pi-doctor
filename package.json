@@ -1,9 +1,17 @@
 {
   "name": "pi-doctor",
   "version": "0.1.0",
-  "private": true,
   "description": "Doctor your Pi coding agent harness: audit injected tools, measure schema token bloat, inspect AGENTS.md, verify search guardrails, and validate memory health.",
   "license": "MIT",
+  "author": "Boyu Li <b0yu-li@users.noreply.github.com>",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/b0yu-li/pi-doctor.git"
+  },
+  "bugs": {
+    "url": "https://github.com/b0yu-li/pi-doctor/issues"
+  },
+  "homepage": "https://github.com/b0yu-li/pi-doctor#readme",
   "type": "module",
   "bin": {
     "pi-doctor": "./bin/pi-doctor.js"
