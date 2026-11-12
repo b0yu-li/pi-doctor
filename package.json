@@ -1,0 +1,37 @@
+{
+  "name": "pi-doctor",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Doctor your Pi coding agent harness: audit injected tools, measure schema token bloat, inspect AGENTS.md, verify search guardrails, and validate memory health.",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "pi-doctor": "./bin/pi-doctor.js"
+  },
+  "keywords": [
+    "pi-package",
+    "pi",
+    "doctor",
+    "diagnostics",
+    "tools",
+    "context",
+    "agents"
+  ],
+  "files": [
+    "README.md",
+    "bin",
+    "extensions"
+  ],
+  "scripts": {
+    "test": "node --test extensions/test/*.test.js",
+    "doctor": "node bin/pi-doctor.js"
+  },
+  "pi": {
+    "extensions": [
+      "./extensions/index.ts"
+    ]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  }
+}
