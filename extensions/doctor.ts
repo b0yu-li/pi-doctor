@@ -406,9 +406,12 @@ export function checkSkills(cwd: string): DiagnosticItem[] {
       try {
         const entries = readdirSync(dir, { withFileTypes: true });
         for (const e of entries) {
-          if (e.isDirectory() && existsSync(join(dir, e.name, "SKILL.md"))) {
-            skills.push(e.name);
-          }
+          const fullPath = join(dir, e.name);
+          try {
+            if (statSync(fullPath).isDirectory() && existsSync(join(fullPath, "SKILL.md"))) {
+              skills.push(e.name);
+            }
+          } catch {}
         }
       } catch {}
     }
