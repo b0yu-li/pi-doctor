@@ -16,6 +16,7 @@ export interface DiagnosticItem {
 export interface DoctorReport {
   timestamp: string;
   cwd: string;
+  worktree?: { isWorktree: boolean; branch?: string; mainRepo?: string };
   summary: {
     pass: number;
     warn: number;
@@ -24,7 +25,13 @@ export interface DoctorReport {
     totalTokensEstimated: number;
   };
   items: DiagnosticItem[];
-  toolsBreakdown?: Array<{ name: string; chars: number; tokens: number; bounced: boolean }>;
+  toolsBreakdown?: Array<{
+    name: string;
+    chars: number;
+    tokens: number;
+    bounced: boolean;
+    exposure?: string;
+  }>;
   contextBreakdown?: Array<{ path: string; lines: number; bytes: number; tokens: number }>;
 }
 
@@ -60,6 +67,24 @@ export function readJsonSafe<T = any>(filePath: string): T | null {
 
 export function estimateTokens(chars: number): number {
   return Math.max(1, Math.round(chars / 4));
+}
+
+export function detectGitWorktree(cwd: string): { isWorktree: boolean; branch?: string; mainRepo?: string } {
+  try {
+    const isInside = execSync("git rev-parse --is-inside-work-tree 2>/dev/null", { cwd, encoding: "utf8" }).trim();
+    if (isInside !== "true") return { isWorktree: false };
+
+    const gitDir = execSync("git rev-parse --git-dir 2>/dev/null", { cwd, encoding: "utf8" }).trim();
+    const commonDir = execSync("git rev-parse --git-common-dir 2>/dev/null", { cwd, encoding: "utf8" }).trim();
+
+    const isLinked = gitDir !== commonDir && gitDir.includes("worktrees");
+    if (isLinked) {
+      const branch = execSync("git branch --show-current 2>/dev/null", { cwd, encoding: "utf8" }).trim();
+      const mainRepo = resolve(cwd, gitDir, "../..");
+      return { isWorktree: true, branch, mainRepo };
+    }
+  } catch {}
+  return { isWorktree: false };
 }
 
 export function checkAuth(settings: any): DiagnosticItem {
@@ -99,45 +124,89 @@ export function checkAuth(settings: any): DiagnosticItem {
 }
 
 export function checkTools(
-  declaredTools: Array<{ name: string; description?: string; parameters?: any }> | null,
+  declaredTools: Array<{ name: string; description?: string; parameters?: any; exposure?: string }> | null,
   bouncerSettings: { exclude?: string[] } | null,
-): { items: DiagnosticItem[]; breakdown: Array<{ name: string; chars: number; tokens: number; bounced: boolean }>; totalTokens: number } {
+): {
+  items: DiagnosticItem[];
+  breakdown: Array<{ name: string; chars: number; tokens: number; bounced: boolean; exposure: string }>;
+  totalTokens: number;
+} {
   const items: DiagnosticItem[] = [];
   const bouncerExcludes = new Set(bouncerSettings?.exclude || []);
 
-  const tools = declaredTools || [];
-  const breakdown = tools.map((t) => {
+  if (declaredTools === null) {
+    items.push({
+      id: "tools-active-loadout",
+      category: "tools",
+      title: "Active Tool Loadout (CLI Mode)",
+      status: "INFO",
+      detail: "CLI mode: live active tool schemas require Pi session (run /doctor in Pi, or pass tool definitions)",
+    });
+
+    items.push({
+      id: "tools-zombie-maintenance",
+      category: "tools",
+      title: "Maintenance Tools Bouncing Configuration",
+      status: "PASS",
+      detail: `${bouncerExcludes.size} tools configured in bouncer exclude list (${[...bouncerExcludes].join(", ") || "none"})`,
+    });
+
+    return { items, breakdown: [], totalTokens: 0 };
+  }
+
+  const breakdown = declaredTools.map((t) => {
     const chars = JSON.stringify(t).length;
+    const exposure = t.exposure || "direct";
     return {
       name: t.name,
       chars,
       tokens: estimateTokens(chars),
       bounced: bouncerExcludes.has(t.name),
+      exposure,
     };
   });
 
   breakdown.sort((a, b) => b.chars - a.chars);
 
-  const activeTools = breakdown.filter((t) => !t.bounced);
-  const totalChars = activeTools.reduce((acc, t) => acc + t.chars, 0);
-  const totalTokens = estimateTokens(totalChars);
+  const activeDirectTools = breakdown.filter(
+    (t) => !t.bounced && (t.exposure === "direct" || t.exposure === "model-only"),
+  );
+  const sandboxTools = breakdown.filter(
+    (t) => !t.bounced && (t.exposure === "codemode" || t.exposure === "deferred"),
+  );
+
+  const directChars = activeDirectTools.reduce((acc, t) => acc + t.chars, 0);
+  const directTokens = estimateTokens(directChars);
+
+  const sandboxChars = sandboxTools.reduce((acc, t) => acc + t.chars, 0);
+  const sandboxTokens = estimateTokens(sandboxChars);
+
+  let detail = `${activeDirectTools.length} direct prompt tools, ${directChars.toLocaleString()} chars (~${directTokens.toLocaleString()} tokens/turn)`;
+  if (sandboxTools.length > 0) {
+    detail += ` · ${sandboxTools.length} sandbox tools in codemode (${sandboxChars.toLocaleString()} chars, 0 prompt tokens/turn)`;
+  }
 
   items.push({
     id: "tools-active-loadout",
     category: "tools",
     title: "Active Tool Loadout & Token Weight",
-    status: totalTokens > 6000 ? "WARN" : "PASS",
-    detail: `${activeTools.length} active tools, ${totalChars.toLocaleString()} chars (~${totalTokens.toLocaleString()} tokens/turn)`,
-    metrics: { activeCount: activeTools.length, totalChars, totalTokens },
+    status: directTokens > 6000 ? "WARN" : "PASS",
+    detail,
+    metrics: {
+      directCount: activeDirectTools.length,
+      directTokens,
+      sandboxCount: sandboxTools.length,
+      sandboxTokens,
+    },
   });
 
-  // Check for zombie maintenance tools that are active (unbounced)
-  const unbouncedZombies = activeTools
+  // Check for zombie maintenance tools that are active in direct prompt loadout
+  const unbouncedZombies = activeDirectTools
     .map((t) => t.name)
     .filter((name) => ZOMBIE_MAINTENANCE_TOOLS.includes(name));
 
   if (unbouncedZombies.length > 0) {
-    const zombieChars = activeTools
+    const zombieChars = activeDirectTools
       .filter((t) => unbouncedZombies.includes(t.name))
       .reduce((acc, t) => acc + t.chars, 0);
 
@@ -155,24 +224,24 @@ export function checkTools(
       category: "tools",
       title: "Maintenance Tools Bouncing",
       status: "PASS",
-      detail: `All known admin/maintenance tools are successfully excluded from prompt loadout`,
+      detail: `All known admin/maintenance tools are successfully excluded from direct prompt loadout`,
     });
   }
 
-  // Check for schema obesity (> 3500 chars)
-  const obeseTools = activeTools.filter((t) => t.chars > 3500);
+  // Check for schema obesity (> 3500 chars) on direct prompt tools
+  const obeseTools = activeDirectTools.filter((t) => t.chars > 3500);
   if (obeseTools.length > 0) {
     items.push({
       id: "tools-heavy-schemas",
       category: "tools",
-      title: "Heavy Tool Schemas (> 3.5 KB)",
+      title: "Heavy Tool Schemas (> 3.5 KB in prompt)",
       status: "INFO",
       detail: obeseTools.map((t) => `${t.name} (~${t.tokens} tok)`).join(", "),
-      fix: "Consider simplifying parameter descriptions or setting MCP exposure to 'codemode'",
+      fix: "Consider simplifying parameter descriptions or setting tool exposure to 'codemode'",
     });
   }
 
-  return { items, breakdown, totalTokens };
+  return { items, breakdown, totalTokens: directTokens };
 }
 
 export function checkContext(cwd: string): {
@@ -238,7 +307,7 @@ export function checkContext(cwd: string): {
         title: `Bloated Context File: ${file.path}`,
         status: "WARN",
         detail: `${file.lines} lines, ${(file.bytes / 1024).toFixed(1)} KB (~${file.tokens} tokens). Contains extensive historical narratives or rubrics.`,
-        fix: "Modularize into 3-tier structure: extract incident autopsies to .retro/ and surface-specific tables into on-demand skills",
+        fix: "Modularize into 3-tier structure: extract incident autopsies to docs/retros/ and surface-specific tables into on-demand skills",
       });
     } else {
       items.push({
@@ -289,12 +358,32 @@ export function checkSearchGuardrails(settings: any): DiagnosticItem[] {
     });
   }
 
-  // Check search provider API keys
+  // Check search provider API keys (env + local .envrc/.env)
   const hasDedicatedSearchKey =
     Boolean(process.env.EXA_API_KEY) ||
     Boolean(process.env.BRAVE_API_KEY) ||
     Boolean(process.env.TAVILY_API_KEY) ||
     Boolean(process.env.PERPLEXITY_API_KEY);
+
+  let keyInFile: string | null = null;
+  if (!hasDedicatedSearchKey) {
+    const candidateFiles = [
+      join(process.cwd(), ".envrc"),
+      join(process.cwd(), ".env"),
+      join(getPiAgentDir(), ".env"),
+    ];
+    for (const f of candidateFiles) {
+      if (existsSync(f)) {
+        try {
+          const content = readFileSync(f, "utf8");
+          if (/(EXA|BRAVE|TAVILY|PERPLEXITY)_API_KEY\s*=/i.test(content)) {
+            keyInFile = f.replace(homedir(), "~");
+            break;
+          }
+        } catch {}
+      }
+    }
+  }
 
   if (hasDedicatedSearchKey) {
     items.push({
@@ -302,7 +391,16 @@ export function checkSearchGuardrails(settings: any): DiagnosticItem[] {
       category: "search",
       title: "Web Search API Provider",
       status: "PASS",
-      detail: "Dedicated search provider API key configured (unthrottled)",
+      detail: "Dedicated search provider API key configured in environment (unthrottled)",
+    });
+  } else if (keyInFile) {
+    items.push({
+      id: "search-provider-api-key",
+      category: "search",
+      title: "Web Search API Provider",
+      status: "INFO",
+      detail: `Dedicated search key declared in ${keyInFile} but not exported into current subshell`,
+      fix: "Run 'direnv allow' or source your env file so the key is exported to Pi",
     });
   } else {
     items.push({
@@ -353,6 +451,21 @@ export function checkMemory(cwd: string): DiagnosticItem[] {
     detail: `Store active at ${activeMemDir.replace(cwd + "/", "./")}; MEMORY.md: ${(memoryChars / 1024).toFixed(1)} KB`,
   });
 
+  // Check for running or hung qmd embed process
+  let runningEmbedProcess: { pid: string; elapsed: string } | null = null;
+  try {
+    const psOut = execSync("ps -eo pid,etime,command 2>/dev/null", { encoding: "utf8", timeout: 2000 });
+    for (const line of psOut.split("\n")) {
+      if (line.includes("qmd") && line.includes("embed") && !line.includes("grep")) {
+        const match = line.trim().match(/^(\d+)\s+([0-9:-]+)\s+/);
+        if (match) {
+          runningEmbedProcess = { pid: match[1], elapsed: match[2] };
+          break;
+        }
+      }
+    }
+  } catch {}
+
   // Check QMD status if qmd binary exists
   try {
     const qmdOut = execSync("qmd status 2>&1", { encoding: "utf8", timeout: 2000 });
@@ -362,6 +475,19 @@ export function checkMemory(cwd: string): DiagnosticItem[] {
     const pending = pendingMatch ? parseInt(pendingMatch[1], 10) : 0;
     const vectors = vectorMatch ? parseInt(vectorMatch[1], 10) : 0;
 
+    if (runningEmbedProcess) {
+      const parts = runningEmbedProcess.elapsed.split(":");
+      const isStalled = parts.length > 2 || (parts.length === 2 && parseInt(parts[0], 10) >= 5);
+      items.push({
+        id: "memory-qmd-process",
+        category: "memory",
+        title: "QMD Embed Process",
+        status: isStalled ? "WARN" : "INFO",
+        detail: `qmd embed (PID ${runningEmbedProcess.pid}) active for ${runningEmbedProcess.elapsed}${isStalled ? " (appears stalled on network/socket)" : ""}`,
+        fix: isStalled ? `Run 'kill -9 ${runningEmbedProcess.pid}' to clear stalled lock, then retry` : undefined,
+      });
+    }
+
     if (vectors === 0 && pending > 0) {
       items.push({
         id: "memory-qmd-embeddings",
@@ -369,7 +495,9 @@ export function checkMemory(cwd: string): DiagnosticItem[] {
         title: "QMD Vector Embeddings",
         status: "WARN",
         detail: `0 vectors embedded (${pending} pending). 'memory_search' in semantic/deep mode will fail; only keyword mode works.`,
-        fix: "Run 'qmd embed' in terminal to build vector embeddings for semantic search",
+        fix: runningEmbedProcess
+          ? `Wait for active embed process PID ${runningEmbedProcess.pid} or terminate if hung`
+          : "Run 'qmd embed' in terminal to build vector embeddings for semantic search",
       });
     } else {
       items.push({
@@ -432,7 +560,7 @@ export function checkSkills(cwd: string): DiagnosticItem[] {
 
 export function runDoctorAudit(
   cwd: string = process.cwd(),
-  declaredTools: Array<{ name: string; description?: string; parameters?: any }> | null = null,
+  declaredTools: Array<{ name: string; description?: string; parameters?: any; exposure?: string }> | null = null,
 ): DoctorReport {
   const agentDir = getPiAgentDir();
   const settings = readJsonSafe(join(agentDir, "settings.json")) || {};
@@ -466,10 +594,12 @@ export function runDoctorAudit(
   const info = items.filter((i) => i.status === "INFO").length;
 
   const totalTokensEstimated = toolsResult.totalTokens + contextResult.totalTokens + 1500; // +1.5k base
+  const worktree = detectGitWorktree(cwd);
 
   return {
     timestamp: new Date().toISOString(),
     cwd,
+    worktree: worktree.isWorktree ? worktree : undefined,
     summary: { pass, warn, fail, info, totalTokensEstimated },
     items,
     toolsBreakdown: toolsResult.breakdown,

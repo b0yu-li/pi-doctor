@@ -17,7 +17,12 @@ export function formatMarkdownReport(report: DoctorReport, sectionFilter?: strin
   const lines: string[] = [];
 
   lines.push(`# Pi Harness Doctor Report`);
-  lines.push(`_Generated: ${report.timestamp} · Working Directory: \`${report.cwd}\`_\n`);
+  let subtitle = `_Generated: ${report.timestamp} · Working Directory: \`${report.cwd}\``;
+  if (report.worktree?.isWorktree) {
+    subtitle += ` (Git Worktree: \`${report.worktree.branch || "detached"}\`)`;
+  }
+  subtitle += `_\n`;
+  lines.push(subtitle);
 
   lines.push(
     `**Health Verdict:** ${report.summary.pass} passed, ${report.summary.warn} warnings, ${report.summary.fail} failures, ${report.summary.info} info · **Est. Fixed Turn Baseline:** ~${report.summary.totalTokensEstimated.toLocaleString()} tokens\n`,
@@ -39,11 +44,18 @@ export function formatMarkdownReport(report: DoctorReport, sectionFilter?: strin
   // If tools requested or full report
   if ((!sectionFilter || sectionFilter === "tools") && report.toolsBreakdown?.length) {
     lines.push(`\n## Active Tools & Schema Weights\n`);
-    lines.push(`| Tool Name | Schema Chars | Est. Tokens | Bounced |`);
-    lines.push(`|:---|---:|---:|:---:|`);
+    lines.push(`| Tool Name | Schema Chars | Est. Tokens | Exposure | Status |`);
+    lines.push(`|:---|---:|---:|:---:|:---:|`);
     for (const t of report.toolsBreakdown) {
-      const bounced = t.bounced ? "✓ Bounced (0 tok)" : "Active";
-      lines.push(`| \`${t.name}\` | ${t.chars.toLocaleString()} | ~${t.tokens} | ${bounced} |`);
+      const isDirect = !t.exposure || t.exposure === "direct" || t.exposure === "model-only";
+      const status = t.bounced
+        ? "✓ Bounced (0 tok)"
+        : isDirect
+        ? "Active in prompt"
+        : "Sandbox (0 prompt tok)";
+      lines.push(
+        `| \`${t.name}\` | ${t.chars.toLocaleString()} | ~${t.tokens} | \`${t.exposure || "direct"}\` | ${status} |`,
+      );
     }
   }
 

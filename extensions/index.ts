@@ -3,10 +3,10 @@
  *
  * Audits:
  * 1. Auth & provider readiness
- * 2. Active tools & schema token overhead (identifies zombie maintenance tools)
+ * 2. Active tools & schema token overhead (identifies zombie maintenance tools & distinguishes direct vs sandbox)
  * 3. AGENTS.md / CLAUDE.md context bloat & line counts
  * 4. Search tool output guardrails (ensures context-mode doesn't shred web_search)
- * 5. Memory store & QMD vector embedding health
+ * 5. Memory store & QMD vector embedding health (flags stalled embedder processes)
  * 6. Skills inventory
  *
  * Commands:
@@ -32,6 +32,9 @@ export default function (pi: ExtensionAPI) {
       try {
         if (typeof (pi as any).getAllTools === "function") {
           declaredTools = (pi as any).getAllTools();
+        } else if (typeof (pi as any).getActiveTools === "function") {
+          const names = (pi as any).getActiveTools();
+          declaredTools = names.map((name: string) => ({ name, exposure: "direct" }));
         }
       } catch {}
 
