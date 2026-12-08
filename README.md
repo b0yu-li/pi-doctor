@@ -36,9 +36,13 @@ node pi-doctor/bin/pi-doctor.js
 
 | Command | Effect |
 |---|---|
-| `/doctor` | Full diagnostic report across all 6 pillars |
+| `/doctor` | Full diagnostic report across all 7 pillars |
 | `/doctor tools` | Deep dive into active tools, schema character lengths, and bouncer exclusions |
-| `/doctor context` | Audit `AGENTS.md` and `CLAUDE.md` line counts, byte sizes, and token weight |
+| `/doctor context` | Audit deduplicated `AGENTS.md`, `CLAUDE.md`, and `.pi/APPEND_SYSTEM.md` token weight |
+| `/doctor search` | Verify search tools and optional `context-mode` guardrails |
+| `/doctor skills` | Validate `SKILL.md` and `.pi/prompts/*.md` YAML frontmatter |
+| `/doctor memory` | Check `pi-memory` store & QMD vector embeddings |
+| `/doctor telemetry` | Unified 7-day summary of `pi-lens`, `pi-guard`, and `pi-memory` telemetry |
 | `/doctor search` | Check search tool guardrails (`contextMode.excludeTools`) and API keys |
 | `/doctor memory` | Audit project memory store and QMD vector embedding status |
 

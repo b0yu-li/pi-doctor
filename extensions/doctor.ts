@@ -1,11 +1,11 @@
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { execSync } from "node:child_process";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 
 export interface DiagnosticItem {
   id: string;
-  category: "tools" | "context" | "search" | "memory" | "auth" | "skills";
+  category: "tools" | "context" | "search" | "memory" | "auth" | "skills" | "telemetry";
   title: string;
   status: "PASS" | "WARN" | "FAIL" | "INFO";
   detail: string;
@@ -254,11 +254,13 @@ export function checkContext(cwd: string): {
 
   const candidatePaths: string[] = [];
 
-  // 1. Current dir
+  // 1. Current dir context files & Pi Layer-2 addendum (.pi/APPEND_SYSTEM.md)
   const currentAgents = join(cwd, "AGENTS.md");
   if (existsSync(currentAgents)) candidatePaths.push(currentAgents);
   const currentClaude = join(cwd, "CLAUDE.md");
   if (existsSync(currentClaude)) candidatePaths.push(currentClaude);
+  const appendSystem = join(cwd, ".pi", "APPEND_SYSTEM.md");
+  if (existsSync(appendSystem)) candidatePaths.push(appendSystem);
 
   // 2. Subdirectories (depth 1-2)
   try {
@@ -281,10 +283,16 @@ export function checkContext(cwd: string): {
     }
   } catch {}
 
+  // Deduplicate symlinked targets by realpath so root AGENTS.md -> sub/AGENTS.md is never double-counted
+  const seenRealPaths = new Set<string>();
   let totalBytes = 0;
 
   for (const p of candidatePaths) {
     try {
+      const real = realpathSync(p);
+      if (seenRealPaths.has(real)) continue;
+      seenRealPaths.add(real);
+
       const stat = statSync(p);
       const content = readFileSync(p, "utf8");
       const lines = content.split("\n").length;
@@ -333,13 +341,31 @@ export function checkContext(cwd: string): {
   return { items, breakdown, totalTokens };
 }
 
+export function isContextModeActive(settings: any): boolean {
+  if (settings?.contextMode) return true;
+  const pkgs: unknown[] = Array.isArray(settings?.packages) ? settings.packages : [];
+  return pkgs.some((entry) => {
+    const src = typeof entry === "string" ? entry : (entry as any)?.source;
+    return typeof src === "string" && !src.startsWith("!") && /context-mode/i.test(src);
+  });
+}
+
 export function checkSearchGuardrails(settings: any): DiagnosticItem[] {
   const items: DiagnosticItem[] = [];
+  const contextModeActive = isContextModeActive(settings);
   const excludedTools: string[] = settings?.contextMode?.excludeTools || [];
 
   const missingFromExcludes = SEARCH_GUARDRAIL_TOOLS.filter((t) => !excludedTools.includes(t));
 
-  if (missingFromExcludes.length > 0) {
+  if (!contextModeActive) {
+    items.push({
+      id: "search-context-mode-interception",
+      category: "search",
+      title: "Search Tool Output Guardrails",
+      status: "PASS",
+      detail: "context-mode not installed — native search outputs pass through unintercepted",
+    });
+  } else if (missingFromExcludes.length > 0) {
     items.push({
       id: "search-context-mode-interception",
       category: "search",
@@ -522,9 +548,68 @@ export function checkMemory(cwd: string): DiagnosticItem[] {
   return items;
 }
 
+export function validateFrontmatterBlock(
+  content: string,
+  options: { kind: "skill" | "prompt"; dirName?: string },
+): string[] {
+  const errors: string[] = [];
+  const normalized = content.replace(/\r\n/g, "\n");
+  if (!normalized.startsWith("---\n")) {
+    errors.push("missing opening YAML frontmatter delimiter (---)");
+    return errors;
+  }
+  const endIdx = normalized.indexOf("\n---", 4);
+  if (endIdx < 0) {
+    errors.push("missing closing YAML frontmatter delimiter (---)");
+    return errors;
+  }
+  const fmLines = normalized.slice(4, endIdx).split("\n");
+  const fields: Record<string, string> = {};
+
+  for (const rawLine of fmLines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const colonIdx = rawLine.indexOf(":");
+    if (colonIdx <= 0) continue;
+    const key = rawLine.slice(0, colonIdx).trim();
+    const val = rawLine.slice(colonIdx + 1).trim();
+    fields[key] = val;
+
+    const isQuoted =
+      (val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"));
+    const isBlockScalar = val === "|" || val === ">" || val === "|-" || val === ">-";
+    if (!isQuoted && !isBlockScalar && val.includes(": ")) {
+      errors.push(`unquoted ": " inside "${key}" value breaks YAML parsing (wrap in quotes)`);
+    }
+  }
+
+  const stripQuotes = (s: string | undefined) =>
+    (s ?? "").replace(/^(['"])(.*)\1$/, "$2").trim();
+
+  const desc = stripQuotes(fields.description);
+  if (!desc) errors.push("missing required frontmatter field: description");
+
+  if (options.kind === "skill") {
+    const name = stripQuotes(fields.name);
+    if (!name) {
+      errors.push("missing required frontmatter field: name");
+    } else {
+      if (!/^[a-z0-9-]+$/.test(name)) {
+        errors.push(`invalid skill name "${name}" (must be lowercase kebab-case)`);
+      }
+      if (options.dirName && name !== options.dirName) {
+        errors.push(`skill name "${name}" does not match parent directory "${options.dirName}"`);
+      }
+    }
+  }
+
+  return errors;
+}
+
 export function checkSkills(cwd: string): DiagnosticItem[] {
   const items: DiagnosticItem[] = [];
   const skills: string[] = [];
+  const broken: string[] = [];
 
   const projectSkillsDir = join(cwd, ".agents", "skills");
   const agentSkillsDir = join(getPiAgentDir(), "skills");
@@ -535,9 +620,17 @@ export function checkSkills(cwd: string): DiagnosticItem[] {
         const entries = readdirSync(dir, { withFileTypes: true });
         for (const e of entries) {
           const fullPath = join(dir, e.name);
+          const skillMd = join(fullPath, "SKILL.md");
           try {
-            if (statSync(fullPath).isDirectory() && existsSync(join(fullPath, "SKILL.md"))) {
+            if (statSync(fullPath).isDirectory() && existsSync(skillMd)) {
               skills.push(e.name);
+              const errs = validateFrontmatterBlock(readFileSync(skillMd, "utf8"), {
+                kind: "skill",
+                dirName: e.name,
+              });
+              if (errs.length > 0) {
+                broken.push(`skill:${e.name} (${errs.join("; ")})`);
+              }
             }
           } catch {}
         }
@@ -545,15 +638,183 @@ export function checkSkills(cwd: string): DiagnosticItem[] {
     }
   }
 
+  const promptsDir = join(cwd, ".pi", "prompts");
+  let promptsChecked = 0;
+  if (existsSync(promptsDir)) {
+    try {
+      for (const f of readdirSync(promptsDir).filter((name) => name.endsWith(".md"))) {
+        const fullPath = join(promptsDir, f);
+        try {
+          if (statSync(fullPath).isFile()) {
+            promptsChecked++;
+            const errs = validateFrontmatterBlock(readFileSync(fullPath, "utf8"), { kind: "prompt" });
+            if (errs.length > 0) {
+              broken.push(`prompt:${f} (${errs.join("; ")})`);
+            }
+          }
+        } catch {}
+      }
+    } catch {}
+  }
+
   const uniqueSkills = [...new Set(skills)];
-  items.push({
-    id: "skills-inventory",
-    category: "skills",
-    title: "On-Demand Skills Discovery",
-    status: "PASS",
-    detail: `${uniqueSkills.length} skills ready: ${uniqueSkills.join(", ") || "none"}`,
-    metrics: { count: uniqueSkills.length },
-  });
+  if (broken.length > 0) {
+    items.push({
+      id: "skills-inventory",
+      category: "skills",
+      title: "Skills & Prompt Frontmatter Validation",
+      status: "FAIL",
+      detail: `${broken.length} invalid resource(s) silently dropped by Pi loader: ${broken.join(" | ")}`,
+      fix: "Fix YAML frontmatter quoting/fields in the listed SKILL.md / prompt files and run /reload",
+      metrics: { count: uniqueSkills.length, promptsChecked, brokenCount: broken.length },
+    });
+  } else {
+    const promptNote = promptsChecked > 0 ? ` · ${promptsChecked} prompt template(s) valid` : "";
+    items.push({
+      id: "skills-inventory",
+      category: "skills",
+      title: "On-Demand Skills & Prompts",
+      status: "PASS",
+      detail: `${uniqueSkills.length} valid skills (${uniqueSkills.join(", ") || "none"})${promptNote}`,
+      metrics: { count: uniqueSkills.length, promptsChecked },
+    });
+  }
+
+  return items;
+}
+
+export function checkEcosystemTelemetry(cwd: string, days = 7, nowMs = Date.now()): DiagnosticItem[] {
+  const items: DiagnosticItem[] = [];
+  const cutoffMs = nowMs - days * 24 * 60 * 60 * 1000;
+  const cutoffDay = new Date(cutoffMs).toISOString().slice(0, 10);
+
+  // 1. pi-lens history.jsonl (fallback to audit.json)
+  const lensHistoryPath = join(cwd, ".pi", "pi-lens", "history.jsonl");
+  const lensAuditPath = join(cwd, ".pi", "pi-lens", "audit.json");
+  if (existsSync(lensHistoryPath)) {
+    const rows: Array<any> = [];
+    try {
+      for (const line of readFileSync(lensHistoryPath, "utf8").split("\n").filter(Boolean)) {
+        try {
+          const parsed = JSON.parse(line);
+          if (Date.parse(parsed.ts) >= cutoffMs) rows.push(parsed);
+        } catch {}
+      }
+    } catch {}
+    if (rows.length > 0) {
+      const sessions = new Set(rows.map((r) => r.sessionId).filter(Boolean)).size;
+      const cacheVals = rows.map((r) => r.cacheHitPct).filter((v: unknown) => typeof v === "number") as number[];
+      const avgCache =
+        cacheVals.length > 0
+          ? `${(cacheVals.reduce((a, b) => a + b, 0) / cacheVals.length).toFixed(1)}%`
+          : "n/a";
+      const mutations = rows.filter((r) => r.prefixMutated).length;
+      const maxSysKb = (rows.reduce((m, r) => Math.max(m, Number(r.sysBytes) || 0), 0) / 1024).toFixed(1);
+      items.push({
+        id: "telemetry-pi-lens",
+        category: "telemetry",
+        title: `pi-lens Wire X-Ray (${days}d)`,
+        status: mutations > 2 ? "WARN" : "PASS",
+        detail: `${rows.length} turn(s) across ${sessions} session(s) · avg cache ${avgCache} · prefix mutations: ${mutations} · peak sys: ${maxSysKb} KB`,
+        fix: mutations > 2 ? "Inspect /lens diff to eliminate mid-session system prompt mutations that bust prompt cache" : undefined,
+      });
+    }
+  } else if (existsSync(lensAuditPath)) {
+    const audit = readJsonSafe(lensAuditPath);
+    if (audit) {
+      const sysKb = audit.systemAnatomy?.totalBytes
+        ? `${(audit.systemAnatomy.totalBytes / 1024).toFixed(1)} KB`
+        : "n/a";
+      items.push({
+        id: "telemetry-pi-lens",
+        category: "telemetry",
+        title: "pi-lens Snapshot (Current Session)",
+        status: "PASS",
+        detail: `${audit.captureCount ?? 0} turn(s) · avg cache ${audit.avgCacheHitPercent ?? "n/a"}% · sys ${sysKb}`,
+      });
+    }
+  }
+
+  // 2. pi-guard events.jsonl & optional workspace rules plugin
+  const guardEventsPath = join(cwd, ".pi", "pi-guard", "events.jsonl");
+  const hasWsRules = existsSync(join(cwd, ".pi", "guard.rules.mjs"));
+  if (existsSync(guardEventsPath)) {
+    const rows: Array<any> = [];
+    try {
+      for (const line of readFileSync(guardEventsPath, "utf8").split("\n").filter(Boolean)) {
+        try {
+          const parsed = JSON.parse(line);
+          if (Date.parse(parsed.ts) >= cutoffMs) rows.push(parsed);
+        } catch {}
+      }
+    } catch {}
+    const savedKb = (rows.reduce((acc, r) => acc + (Number(r.savedBytes) || 0), 0) / 1024).toFixed(1);
+    const challenged = rows.filter((r) => r.outcome === "challenged").length;
+    const resolved = rows.filter((r) => r.outcome === "challenge_resolved").length;
+    items.push({
+      id: "telemetry-pi-guard",
+      category: "telemetry",
+      title: `pi-guard Runtime Middleware (${days}d)`,
+      status: "PASS",
+      detail: `${rows.length} intervention(s) · saved ${savedKb} KB ctx · challenges: ${challenged} (resolved: ${resolved}) · workspace rules: ${hasWsRules ? "active" : "none"}`,
+    });
+  } else if (hasWsRules) {
+    items.push({
+      id: "telemetry-pi-guard",
+      category: "telemetry",
+      title: "pi-guard Runtime Middleware",
+      status: "INFO",
+      detail: "Workspace plugin .pi/guard.rules.mjs detected (0 interventions recorded yet)",
+    });
+  }
+
+  // 3. pi-memory windowed dailyBuckets telemetry
+  const memCandidates = [
+    join(cwd, ".pi", "memory", ".recovery", "telemetry.json"),
+    join(cwd, ".pi", "agent", "memory", ".recovery", "telemetry.json"),
+  ];
+  const memPath = memCandidates.find((p) => existsSync(p));
+  if (memPath) {
+    const tel = readJsonSafe(memPath);
+    const rs = tel?.retrievalStats;
+    if (rs) {
+      const buckets = rs.dailyBuckets && typeof rs.dailyBuckets === "object" ? rs.dailyBuckets : null;
+      const winEntries = buckets
+        ? Object.entries(buckets).filter(([day]) => day >= cutoffDay)
+        : [];
+      if (winEntries.length > 0) {
+        let turns = 0;
+        let hits = 0;
+        let timeouts = 0;
+        let totalMs = 0;
+        for (const [, b] of winEntries as Array<[string, any]>) {
+          turns += b.turns || 0;
+          hits += b.hits || 0;
+          timeouts += b.timeouts || 0;
+          totalMs += b.totalDurationMs || 0;
+        }
+        const hitPct = turns > 0 ? ((hits / turns) * 100).toFixed(1) : "0.0";
+        const avgMs = turns > 0 ? Math.round(totalMs / turns) : 0;
+        items.push({
+          id: "telemetry-pi-memory",
+          category: "telemetry",
+          title: `pi-memory Retrieval (${days}d Windowed)`,
+          status: timeouts > 0 ? "WARN" : "PASS",
+          detail: `${turns} turn(s) across ${winEntries.length} day(s) · hit rate ${hitPct}% · avg ${avgMs}ms · timeouts: ${timeouts}`,
+          fix: timeouts > 0 ? "Run 'qmd doctor' to inspect slow or hung local vector searches" : undefined,
+        });
+      } else if (rs.totalTurns > 0) {
+        const hitPct = (((rs.hits || 0) / rs.totalTurns) * 100).toFixed(1);
+        items.push({
+          id: "telemetry-pi-memory",
+          category: "telemetry",
+          title: "pi-memory Retrieval (All-Time)",
+          status: (rs.timeouts || 0) > 0 ? "WARN" : "PASS",
+          detail: `${rs.totalTurns} turn(s) · hit rate ${hitPct}% · avg ${rs.avgDurationMs ?? 0}ms · timeouts: ${rs.timeouts || 0}`,
+        });
+      }
+    }
+  }
 
   return items;
 }
@@ -575,7 +836,7 @@ export function runDoctorAudit(
   const toolsResult = checkTools(declaredTools, bouncer);
   items.push(...toolsResult.items);
 
-  // Pillar 3: Context
+  // Pillar 3: Context (deduplicated symlinks + .pi/APPEND_SYSTEM.md)
   const contextResult = checkContext(cwd);
   items.push(...contextResult.items);
 
@@ -585,8 +846,11 @@ export function runDoctorAudit(
   // Pillar 5: Memory
   items.push(...checkMemory(cwd));
 
-  // Pillar 6: Skills
+  // Pillar 6: Skills & Prompt Frontmatter
   items.push(...checkSkills(cwd));
+
+  // Pillar 7: Ecosystem Telemetry (pi-lens, pi-guard, pi-memory)
+  items.push(...checkEcosystemTelemetry(cwd));
 
   const pass = items.filter((i) => i.status === "PASS").length;
   const warn = items.filter((i) => i.status === "WARN").length;

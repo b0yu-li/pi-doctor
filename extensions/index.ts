@@ -40,7 +40,7 @@ export default function (pi: ExtensionAPI) {
 
       const report = runDoctorAudit(ctx.cwd || process.cwd(), declaredTools);
 
-      const filter = ["tools", "context", "search", "memory", "auth", "skills"].includes(sub)
+      const filter = ["tools", "context", "search", "memory", "auth", "skills", "telemetry"].includes(sub)
         ? sub
         : undefined;
 
