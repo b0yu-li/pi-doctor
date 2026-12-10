@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 
 export interface DiagnosticItem {
   id: string;
-  category: "tools" | "context" | "search" | "memory" | "auth" | "skills" | "telemetry";
+  category: "tools" | "context" | "search" | "memory" | "auth" | "skills" | "telemetry" | "synergy";
   title: string;
   status: "PASS" | "WARN" | "FAIL" | "INFO";
   detail: string;
@@ -43,7 +43,20 @@ const ZOMBIE_MAINTENANCE_TOOLS = [
   "memory_status",
   "memory_restore",
   "memory_forget",
+  "scratchpad",
 ];
+
+const RETRO_AUDIT_TOOL_PATTERN =
+  /^(?:ctx_|scratchpad$)|(?:^|_)(?:status|doctor|upgrade|purge|stats|forget|restore|audit|retro|debug|inspect|diagnostics?)$/i;
+
+/**
+ * Identifies retro, audit, diagnostic, or admin/maintenance tools that should use
+ * progressive disclosure (`exposure: "deferred"` / `"codemode"` or a `/slash` command)
+ * rather than bloating Turn-0 direct tool declarations.
+ */
+export function isRetroOrAuditTool(name: string): boolean {
+  return ZOMBIE_MAINTENANCE_TOOLS.includes(name) || RETRO_AUDIT_TOOL_PATTERN.test(name);
+}
 
 const SEARCH_GUARDRAIL_TOOLS = [
   "web_search",
@@ -200,10 +213,10 @@ export function checkTools(
     },
   });
 
-  // Check for zombie maintenance tools that are active in direct prompt loadout
+  // Check for retro/audit/maintenance tools that are still declared `direct` on Turn 0
   const unbouncedZombies = activeDirectTools
     .map((t) => t.name)
-    .filter((name) => ZOMBIE_MAINTENANCE_TOOLS.includes(name));
+    .filter((name) => isRetroOrAuditTool(name));
 
   if (unbouncedZombies.length > 0) {
     const zombieChars = activeDirectTools
@@ -213,18 +226,18 @@ export function checkTools(
     items.push({
       id: "tools-zombie-maintenance",
       category: "tools",
-      title: "Unbounced Maintenance Tools",
+      title: "Unbounced Maintenance / Retro Tools (Turn-0 Bloat)",
       status: "WARN",
-      detail: `${unbouncedZombies.length} admin tools spend ~${estimateTokens(zombieChars)} tokens every turn: ${unbouncedZombies.join(", ")}`,
-      fix: `Add ${unbouncedZombies.map((s) => `"${s}"`).join(", ")} to ~/.pi/agent/pi-tools-bouncer.json "exclude" list`,
+      detail: `${unbouncedZombies.length} retro/audit/admin tool(s) spend ~${estimateTokens(zombieChars)} tokens on every turn: ${unbouncedZombies.join(", ")}`,
+      fix: `Move owned tools to exposure: "deferred" (+ namespace) or a /slash command (0 Turn-0 tokens); for 3rd-party tools add ${unbouncedZombies.map((s) => `"${s}"`).join(", ")} to ~/.pi/agent/pi-tools-bouncer.json`,
     });
   } else {
     items.push({
       id: "tools-zombie-maintenance",
       category: "tools",
-      title: "Maintenance Tools Bouncing",
+      title: "Maintenance & Retro Tools Progressive Disclosure",
       status: "PASS",
-      detail: `All known admin/maintenance tools are successfully excluded from direct prompt loadout`,
+      detail: `0 retro/audit/admin tools leaking into Turn-0 direct prompt loadout (${sandboxTools.length} progressive/sandbox tool(s) at 0 direct tokens)`,
     });
   }
 
@@ -751,12 +764,16 @@ export function checkEcosystemTelemetry(cwd: string, days = 7, nowMs = Date.now(
     const savedKb = (rows.reduce((acc, r) => acc + (Number(r.savedBytes) || 0), 0) / 1024).toFixed(1);
     const challenged = rows.filter((r) => r.outcome === "challenged").length;
     const resolved = rows.filter((r) => r.outcome === "challenge_resolved").length;
+    const unresolved = rows.filter((r) => r.outcome === "challenge_unresolved").length;
+    const compacted = rows.filter((r) => r.outcome === "compacted").length;
+    const rereads = rows.filter((r) => r.outcome === "compaction_reread").length;
     items.push({
       id: "telemetry-pi-guard",
       category: "telemetry",
       title: `pi-guard Runtime Middleware (${days}d)`,
-      status: "PASS",
-      detail: `${rows.length} intervention(s) · saved ${savedKb} KB ctx · challenges: ${challenged} (resolved: ${resolved}) · workspace rules: ${hasWsRules ? "active" : "none"}`,
+      status: unresolved > 0 ? "WARN" : "PASS",
+      detail: `${rows.length} intervention(s) · saved ${savedKb} KB ctx · compacted: ${compacted} (rereads: ${rereads}) · challenges: ${challenged} (resolved: ${resolved})${unresolved > 0 ? ` · unresolved: ${unresolved}` : ""} · workspace rules: ${hasWsRules ? "active" : "none"}`,
+      fix: unresolved > 0 ? "Inspect .pi/pi-guard/events.jsonl for challenge_unresolved turns" : undefined,
     });
   } else if (hasWsRules) {
     items.push({
@@ -819,6 +836,415 @@ export function checkEcosystemTelemetry(cwd: string, days = 7, nowMs = Date.now(
   return items;
 }
 
+function readJsonlWindow(filePath: string, cutoffMs: number): Array<any> {
+  if (!existsSync(filePath)) return [];
+  const rows: Array<any> = [];
+  try {
+    for (const line of readFileSync(filePath, "utf8").split("\n").filter(Boolean)) {
+      try {
+        const parsed = JSON.parse(line);
+        const tsMs = Date.parse(parsed.ts);
+        if (!Number.isFinite(tsMs) || tsMs >= cutoffMs) rows.push(parsed);
+      } catch {}
+    }
+  } catch {}
+  return rows;
+}
+
+function detectInstalledFamily(settings: any): {
+  installed: string[];
+  hasContextMode: boolean;
+} {
+  const pkgEntries: string[] = [];
+  const rawPkgs = Array.isArray(settings?.packages) ? settings.packages : [];
+  for (const p of rawPkgs) {
+    if (typeof p === "string") pkgEntries.push(p.toLowerCase());
+    else if (p && typeof p === "object" && typeof p.source === "string") pkgEntries.push(p.source.toLowerCase());
+  }
+  const familyNames = ["pi-tools-bouncer", "pi-lens", "pi-memory", "pi-guard", "pi-doctor"];
+  const installed = familyNames.filter((name) => pkgEntries.some((entry) => entry.includes(name)));
+  const hasContextMode = isContextModeActive(settings);
+  return { installed, hasContextMode };
+}
+
+/**
+ * Pillar 8: Cross-Extension Synergy Audit (S1–S6).
+ * Joins read-only telemetry artifacts across pi-lens, pi-guard, pi-memory, and pi-tools-bouncer
+ * without tight runtime coupling, catching failure modes invisible to any single extension.
+ */
+export function checkEcosystemSynergy(
+  cwd: string,
+  settings: any = {},
+  bouncer: any = {},
+  days = 7,
+  nowMs = Date.now(),
+  declaredTools: Array<{ name: string; description?: string; parameters?: any; exposure?: string }> | null = null,
+): DiagnosticItem[] {
+  const items: DiagnosticItem[] = [];
+  const cutoffMs = nowMs - days * 24 * 60 * 60 * 1000;
+  const cutoffDay = new Date(cutoffMs).toISOString().slice(0, 10);
+
+  const lensHistoryPath = join(cwd, ".pi", "pi-lens", "history.jsonl");
+  const lensAuditPath = join(cwd, ".pi", "pi-lens", "audit.json");
+  const guardEventsPath = join(cwd, ".pi", "pi-guard", "events.jsonl");
+  const bouncerStatusPath = join(cwd, ".pi", "pi-tools-bouncer", "status.json");
+  const memCandidates = [
+    join(cwd, ".pi", "memory", ".recovery", "telemetry.json"),
+    join(cwd, ".pi", "agent", "memory", ".recovery", "telemetry.json"),
+  ];
+  const memPath = memCandidates.find((p) => existsSync(p));
+
+  const lensHistory = readJsonlWindow(lensHistoryPath, cutoffMs);
+  const lensAudit = readJsonSafe(lensAuditPath);
+  const guardEvents = readJsonlWindow(guardEventsPath, cutoffMs);
+  const bouncerStatus = readJsonSafe(bouncerStatusPath);
+  const memTel = memPath ? readJsonSafe(memPath) : null;
+
+  // S1: pi-guard × pi-lens — Compaction Quality vs. Re-Read Tax & Residual Bloat
+  if (guardEvents.length > 0 || lensHistory.length > 0) {
+    const compacted = guardEvents.filter((e) => e.outcome === "compacted");
+    const rereads = guardEvents.filter((e) => e.outcome === "compaction_reread");
+    const spillReads = guardEvents.filter((e) => e.outcome === "compaction_spill_read");
+    const utilVals: number[] = [];
+    for (const e of compacted) {
+      if (typeof e.metrics?.budgetUtilPct === "number" && Number.isFinite(e.metrics.budgetUtilPct)) {
+        utilVals.push(e.metrics.budgetUtilPct);
+      } else if (typeof e.detail === "string") {
+        const m = e.detail.match(/budgetUtil=(\d+)%/);
+        if (m) utilVals.push(Number(m[1]));
+      }
+    }
+    const avgBudgetUtil =
+      utilVals.length > 0 ? Math.round(utilVals.reduce((a, b) => a + b, 0) / utilVals.length) : null;
+    const reReadPct = compacted.length > 0 ? Number(((rereads.length / compacted.length) * 100).toFixed(1)) : 0;
+
+    // Join pi-lens bloat rate across sessions where pi-guard also ran (fallback to all lens turns)
+    const guardSessions = new Set(guardEvents.map((e) => e.sessionId).filter(Boolean));
+    const overlappingLens =
+      guardSessions.size > 0
+        ? lensHistory.filter((r) => r.sessionId && guardSessions.has(r.sessionId))
+        : lensHistory;
+    const lensPool = overlappingLens.length > 0 ? overlappingLens : lensHistory;
+    const totalBloat = lensPool.reduce((sum, r) => sum + (Number(r.bloatFlags) || 0), 0);
+    const bloatPerTurn = lensPool.length > 0 ? Number((totalBloat / lensPool.length).toFixed(2)) : 0;
+
+    const overCrushed = avgBudgetUtil !== null && avgBudgetUtil < 40;
+    const highReReads = compacted.length >= 3 && reReadPct > 15;
+    const highResidualBloat = guardEvents.length > 0 && lensPool.length >= 10 && bloatPerTurn > 1.5;
+
+    let status: DiagnosticItem["status"] = "PASS";
+    const fixes: string[] = [];
+    if (overCrushed) {
+      status = "WARN";
+      fixes.push(`Avg compaction budget utilization is only ${avgBudgetUtil}% (<40%) — upgrade pi-guard water-filling compactor to stop over-crushing small keys`);
+    }
+    if (highReReads) {
+      status = "WARN";
+      fixes.push(`${reReadPct}% of compactions triggered immediate same-file re-reads — preserve more per-key budget or project smaller inside JS`);
+    }
+    if (highResidualBloat) {
+      status = "WARN";
+      fixes.push(`pi-lens still sees ${bloatPerTurn} bloatFlags/turn despite pi-guard — inspect top oversized read/codemode payloads in /lens`);
+    }
+
+    const utilText = avgBudgetUtil !== null ? `${avgBudgetUtil}%` : "n/a (legacy events)";
+    items.push({
+      id: "synergy-guard-lens-compaction",
+      category: "synergy",
+      title: `S1: pi-guard × pi-lens Compaction Quality (${days}d)`,
+      status,
+      detail: `compactions: ${compacted.length} · avg budget util: ${utilText} · re-reads: ${rereads.length} (${reReadPct}%) · spill reads: ${spillReads.length} · lens bloat/turn: ${bloatPerTurn} (${lensPool.length}t)`,
+      fix: fixes.length > 0 ? fixes.join("; ") : undefined,
+      metrics: {
+        compactions: compacted.length,
+        rereads: rereads.length,
+        reReadPct,
+        bloatPerTurn,
+        ...(avgBudgetUtil !== null ? { avgBudgetUtil } : {}),
+      },
+    });
+  }
+
+  // S2: pi-memory × pi-lens — Prompt Cache Stability vs. Ambient Memory Share
+  if (lensAudit || lensHistory.length > 0) {
+    const sections = Array.isArray(lensAudit?.systemAnatomy?.sections) ? lensAudit.systemAnatomy.sections : [];
+    const ambientSec = sections.find((s: any) => typeof s?.name === "string" && /Ambient Memory/i.test(s.name));
+    const histAmbientShares = lensHistory
+      .map((r) => r.ambientMemSharePct)
+      .filter((v: unknown): v is number => typeof v === "number" && Number.isFinite(v));
+    const ambientSharePct: number | null =
+      typeof ambientSec?.sharePct === "number"
+        ? ambientSec.sharePct
+        : histAmbientShares.length > 0
+          ? Number((histAmbientShares.reduce((a, b) => a + b, 0) / histAmbientShares.length).toFixed(1))
+          : null;
+
+    const totalMutations = lensHistory.filter((r) => r.prefixMutated).length;
+    const memCausedMutations = lensHistory.filter(
+      (r) =>
+        r.prefixMutated &&
+        Array.isArray(r.mutatedSections) &&
+        r.mutatedSections.some((s: string) => /Ambient Memory/i.test(s)),
+    ).length;
+
+    const cacheVals = lensHistory
+      .map((r) => r.cacheHitPct)
+      .filter((v: unknown): v is number => typeof v === "number" && Number.isFinite(v));
+    const avgCachePct =
+      cacheVals.length > 0 ? Number((cacheVals.reduce((a, b) => a + b, 0) / cacheVals.length).toFixed(1)) : null;
+
+    let memTimeouts = 0;
+    const buckets = memTel?.retrievalStats?.dailyBuckets;
+    if (buckets && typeof buckets === "object") {
+      for (const [day, b] of Object.entries(buckets) as Array<[string, any]>) {
+        if (day >= cutoffDay) memTimeouts += Number(b?.timeouts) || 0;
+      }
+    }
+
+    const heavyAmbient = ambientSharePct !== null && ambientSharePct > 35;
+    const cacheBustedByMem = memCausedMutations > 0;
+    const status: DiagnosticItem["status"] = heavyAmbient || cacheBustedByMem || memTimeouts > 0 ? "WARN" : "PASS";
+    const fixes: string[] = [];
+    if (cacheBustedByMem) {
+      fixes.push(`Ambient Memory mutated ${memCausedMutations}x mid-session, busting prompt cache — avoid live MEMORY.md rewrites during long sessions`);
+    }
+    if (heavyAmbient) {
+      fixes.push(`Ambient Memory is ${ambientSharePct}% of system prompt (>35%) — migrate verbose MEMORY.md notes into knowledge/*.md dossiers`);
+    }
+    if (memTimeouts > 0) {
+      fixes.push(`${memTimeouts} pi-memory QMD timeout(s) — run 'qmd doctor'`);
+    }
+
+    items.push({
+      id: "synergy-memory-lens-cache",
+      category: "synergy",
+      title: `S2: pi-memory × pi-lens Cache & Weight (${days}d)`,
+      status,
+      detail: `ambient memory share: ${ambientSharePct !== null ? `${ambientSharePct}%` : "n/a"} · prefix mutations: ${totalMutations} (memory-attributed: ${memCausedMutations}) · avg cache: ${avgCachePct !== null ? `${avgCachePct}%` : "n/a"} · mem timeouts: ${memTimeouts}`,
+      fix: fixes.length > 0 ? fixes.join("; ") : undefined,
+    });
+  }
+
+  // S3: pi-tools-bouncer × pi-lens — Wire-Verified Loadout Hygiene
+  const configuredExcludes: string[] = Array.isArray(bouncer?.exclude)
+    ? bouncer.exclude.map(String)
+    : Array.isArray(bouncerStatus?.excludedConfigured)
+      ? bouncerStatus.excludedConfigured.map(String)
+      : [];
+  const wireToolNames: string[] | null = Array.isArray(lensAudit?.wireTools?.names)
+    ? lensAudit.wireTools.names.map(String)
+    : null;
+
+  if (configuredExcludes.length > 0 || bouncerStatus) {
+    if (wireToolNames) {
+      const wireSet = new Set(wireToolNames);
+      const leaked = configuredExcludes.filter((t) => wireSet.has(t));
+      const strippedCount = Array.isArray(bouncerStatus?.strippedTools) ? bouncerStatus.strippedTools.length : null;
+      const wireTokens = typeof lensAudit?.wireTools?.estTokens === "number" ? lensAudit.wireTools.estTokens : null;
+
+      items.push({
+        id: "synergy-bouncer-lens-wire",
+        category: "synergy",
+        title: "S3: pi-tools-bouncer × pi-lens Wire Verification",
+        status: leaked.length > 0 ? "FAIL" : "PASS",
+        detail:
+          leaked.length > 0
+            ? `LEAKED ${leaked.length} bounced tool(s) on live wire: ${leaked.join(", ")} (wire tools: ${wireToolNames.length})`
+            : `0/${configuredExcludes.length} excluded tools leaked onto wire · live wire tools: ${wireToolNames.length}${wireTokens !== null ? ` (~${wireTokens} tok)` : ""}${strippedCount !== null ? ` · session stripped: ${strippedCount}` : ""}`,
+        fix:
+          leaked.length > 0
+            ? "Check pi-tools-bouncer load order & exact case-sensitive tool names; run /bouncer reload"
+            : undefined,
+      });
+    } else {
+      items.push({
+        id: "synergy-bouncer-lens-wire",
+        category: "synergy",
+        title: "S3: pi-tools-bouncer × pi-lens Wire Verification",
+        status: "INFO",
+        detail: `${configuredExcludes.length} tool(s) excluded in bouncer config; waiting for pi-lens wireTools capture in .pi/pi-lens/audit.json`,
+      });
+    }
+  }
+
+  // S4: pi-guard Chronic Rule Loops & Unresolved Challenges
+  if (guardEvents.length > 0) {
+    const ruleCounts = new Map<string, number>();
+    let unresolvedChallenges = 0;
+    for (const e of guardEvents) {
+      if (e.outcome === "challenge_unresolved") unresolvedChallenges++;
+      if (e.outcome === "compaction_spill_read") continue; // healthy readback, not a hotspot
+      const rule = String(e.rule || "unknown");
+      ruleCounts.set(rule, (ruleCounts.get(rule) || 0) + 1);
+    }
+    const sortedRules = [...ruleCounts.entries()].sort((a, b) => b[1] - a[1]);
+    const topHotspots = sortedRules
+      .slice(0, 3)
+      .map(([r, c]) => `${r}:${c}`)
+      .join(", ");
+    const topCount = sortedRules[0]?.[1] ?? 0;
+    const isChronic = topCount >= 20 || unresolvedChallenges > 0;
+
+    items.push({
+      id: "synergy-guard-hotspots",
+      category: "synergy",
+      title: `S4: pi-guard Chronic Hotspots (${days}d)`,
+      status: isChronic ? "WARN" : "PASS",
+      detail: `top rules: ${topHotspots || "none"} · unresolved challenges: ${unresolvedChallenges}`,
+      fix: isChronic
+        ? `Fix root cause of recurring rule '${sortedRules[0]?.[0]}' (${topCount}x in ${days}d) in AGENTS.md/tooling instead of relying on runtime interception`
+        : undefined,
+    });
+  }
+
+  // S5: All 5 Packages — Ecosystem Wiring, Freshness & Hook-Conflict Matrix
+  const { installed, hasContextMode } = detectInstalledFamily(settings);
+  const hasGuardInstalled = installed.includes("pi-guard") || existsSync(guardEventsPath);
+  const hasLensInstalled = installed.includes("pi-lens") || existsSync(lensHistoryPath) || existsSync(lensAuditPath);
+  const hasMemInstalled = installed.includes("pi-memory") || Boolean(memPath);
+  const hasBouncerInstalled = installed.includes("pi-tools-bouncer") || configuredExcludes.length > 0;
+
+  const conflicts: string[] = [];
+  if (hasContextMode && hasGuardInstalled) {
+    conflicts.push("context-mode + pi-guard BOTH active (double tool_result interception risk)");
+  }
+
+  const staleSignals: string[] = [];
+  if (hasLensInstalled && lensHistory.length > 0) {
+    if (hasMemInstalled && !memTel) {
+      staleSignals.push("pi-memory installed but no telemetry.json found");
+    }
+    if (hasBouncerInstalled && bouncerStatus && Date.parse(bouncerStatus.ts) < cutoffMs) {
+      staleSignals.push(`pi-tools-bouncer status.json stale (>${days}d)`);
+    }
+  } else if (hasLensInstalled && guardEvents.length > 0 && lensHistory.length === 0 && !lensAudit) {
+    staleSignals.push("pi-lens installed but emitted 0 captures while pi-guard is active");
+  }
+
+  const activeList = [
+    hasBouncerInstalled ? "pi-tools-bouncer" : null,
+    hasLensInstalled ? "pi-lens" : null,
+    hasMemInstalled ? "pi-memory" : null,
+    hasGuardInstalled ? "pi-guard" : null,
+    "pi-doctor",
+  ].filter(Boolean) as string[];
+
+  let s5Status: DiagnosticItem["status"] = "PASS";
+  if (conflicts.length > 0) s5Status = "FAIL";
+  else if (staleSignals.length > 0) s5Status = "WARN";
+  else if (hasGuardInstalled && !hasLensInstalled) s5Status = "INFO";
+
+  const detailParts = [`active suite (${activeList.length}/5): ${activeList.join(", ")}`];
+  if (conflicts.length > 0) detailParts.push(`CONFLICTS: ${conflicts.join("; ")}`);
+  if (staleSignals.length > 0) detailParts.push(`stale/silent: ${staleSignals.join("; ")}`);
+  if (hasGuardInstalled && !hasLensInstalled) detailParts.push("install pi-lens to unlock S1/S2/S3 wire cross-checks");
+
+  items.push({
+    id: "synergy-ecosystem-wiring",
+    category: "synergy",
+    title: "S5: pi-family Wiring, Freshness & Hook Conflicts",
+    status: s5Status,
+    detail: detailParts.join(" · "),
+    fix:
+      conflicts.length > 0
+        ? "Remove context-mode when using native codemode + pi-guard to prevent double output mangling"
+        : staleSignals.length > 0
+          ? "Check Pi extension load logs; restart session to verify hooks fire cleanly"
+          : undefined,
+  });
+
+  // S6: Turn-0 Cold-Start Context Budget & Progressive Disclosure Audit
+  const bouncerExcludeSet = new Set(configuredExcludes);
+  const sysTotalTok =
+    typeof lensAudit?.systemAnatomy?.totalEstTokens === "number"
+      ? lensAudit.systemAnatomy.totalEstTokens
+      : null;
+  const ambientSection = Array.isArray(lensAudit?.systemAnatomy?.sections)
+    ? lensAudit.systemAnatomy.sections.find((s: any) => typeof s?.name === "string" && /Ambient Memory/i.test(s.name))
+    : null;
+  const ambientMemTok = typeof ambientSection?.estTokens === "number" ? ambientSection.estTokens : null;
+  const ambientMemShare = typeof ambientSection?.sharePct === "number" ? ambientSection.sharePct : null;
+
+  let directToolCount: number | null = null;
+  let directToolTok: number | null = null;
+  let progressiveToolCount = 0;
+  let retroDirectLeaks: string[] = [];
+
+  if (Array.isArray(declaredTools)) {
+    const activeDirect = declaredTools.filter((t) => {
+      const exp = t.exposure || "direct";
+      return !bouncerExcludeSet.has(t.name) && (exp === "direct" || exp === "model-only");
+    });
+    const progressive = declaredTools.filter((t) => {
+      const exp = t.exposure || "direct";
+      return !bouncerExcludeSet.has(t.name) && (exp === "deferred" || exp === "codemode");
+    });
+    directToolCount = activeDirect.length;
+    directToolTok = estimateTokens(activeDirect.reduce((sum, t) => sum + JSON.stringify(t).length, 0));
+    progressiveToolCount = progressive.length;
+    retroDirectLeaks = activeDirect.map((t) => t.name).filter((n) => isRetroOrAuditTool(n));
+  } else if (wireToolNames) {
+    directToolCount = wireToolNames.length;
+    directToolTok = typeof lensAudit?.wireTools?.estTokens === "number" ? lensAudit.wireTools.estTokens : null;
+    retroDirectLeaks = wireToolNames.filter((n) => isRetroOrAuditTool(n));
+  }
+
+  if (sysTotalTok !== null || directToolTok !== null) {
+    const coldStartTok = (sysTotalTok ?? 0) + (directToolTok ?? 0);
+    const s6Fixes: string[] = [];
+    if (retroDirectLeaks.length > 0) {
+      s6Fixes.push(
+        `Move retro/audit tool(s) (${retroDirectLeaks.join(", ")}) to exposure: "deferred" (+ namespace) or /slash commands (0 Turn-0 tokens)`,
+      );
+    }
+    if (ambientMemTok !== null && ambientMemTok > 4000) {
+      s6Fixes.push(
+        `Ambient Memory injects ~${ambientMemTok.toLocaleString()} tok on Turn 0 (>4,000 tok) — migrate verbose MEMORY.md entries into knowledge/*.md dossiers`,
+      );
+    }
+    if (coldStartTok > 16000) {
+      s6Fixes.push(
+        `Total Turn-0 fixed tax (~${coldStartTok.toLocaleString()} tok) exceeds 16,000 tok target — move rarely used direct tools to exposure: "deferred" and trim system prompt layers`,
+      );
+    }
+
+    const s6Status: DiagnosticItem["status"] = s6Fixes.length > 0 ? "WARN" : "PASS";
+    const s6Parts = [
+      `cold-start: ~${coldStartTok.toLocaleString()} tok`,
+      `sys: ${sysTotalTok !== null ? `~${sysTotalTok.toLocaleString()} tok` : "n/a"}`,
+      `direct tools: ${directToolCount !== null ? `${directToolCount}${directToolTok !== null ? ` (~${directToolTok.toLocaleString()} tok)` : ""}` : "n/a (run /doctor or capture pi-lens wireTools)"}`,
+    ];
+    if (ambientMemTok !== null) {
+      s6Parts.push(`ambient mem: ~${ambientMemTok.toLocaleString()} tok (${ambientMemShare ?? "?"}%)`);
+    }
+    if (progressiveToolCount > 0) {
+      s6Parts.push(`progressive/deferred: ${progressiveToolCount}`);
+    }
+    s6Parts.push(
+      `retro/audit direct leaks: ${retroDirectLeaks.length}${retroDirectLeaks.length > 0 ? ` (${retroDirectLeaks.join(", ")})` : ""}`,
+    );
+
+    items.push({
+      id: "synergy-cold-start-bloat",
+      category: "synergy",
+      title: "S6: Turn-0 Cold-Start Budget & Progressive Disclosure",
+      status: s6Status,
+      detail: s6Parts.join(" · "),
+      fix: s6Fixes.length > 0 ? s6Fixes.join("; ") : undefined,
+      metrics: {
+        coldStartTok,
+        ...(sysTotalTok !== null ? { sysTotalTok } : {}),
+        ...(directToolTok !== null ? { directToolTok } : {}),
+        ...(ambientMemTok !== null ? { ambientMemTok } : {}),
+        retroDirectLeaks: retroDirectLeaks.length,
+        progressiveToolCount,
+      },
+    });
+  }
+
+  return items;
+}
+
 export function runDoctorAudit(
   cwd: string = process.cwd(),
   declaredTools: Array<{ name: string; description?: string; parameters?: any; exposure?: string }> | null = null,
@@ -851,6 +1277,9 @@ export function runDoctorAudit(
 
   // Pillar 7: Ecosystem Telemetry (pi-lens, pi-guard, pi-memory)
   items.push(...checkEcosystemTelemetry(cwd));
+
+  // Pillar 8: Cross-Extension Synergy (S1–S6)
+  items.push(...checkEcosystemSynergy(cwd, settings, bouncer, 7, Date.now(), declaredTools));
 
   const pass = items.filter((i) => i.status === "PASS").length;
   const warn = items.filter((i) => i.status === "WARN").length;

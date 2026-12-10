@@ -10,6 +10,8 @@ import {
   checkSearchGuardrails,
   checkSkills,
   checkEcosystemTelemetry,
+  checkEcosystemSynergy,
+  isRetroOrAuditTool,
   validateFrontmatterBlock,
   detectGitWorktree,
   runDoctorAudit,
@@ -238,6 +240,152 @@ test("checkEcosystemTelemetry aggregates pi-lens, pi-guard, and pi-memory window
     assert.ok(guard?.detail.includes("challenges: 1 (resolved: 1)"));
     assert.equal(mem?.status, "PASS");
     assert.ok(mem?.detail.includes("hit rate 90.0%"));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("checkEcosystemSynergy detects S1-S5 healthy synergy across pi-family artifacts", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-doc-syn-ok-"));
+  try {
+    const nowIso = new Date().toISOString();
+    const today = nowIso.slice(0, 10);
+    fs.mkdirSync(path.join(tmpDir, ".pi", "pi-lens"), { recursive: true });
+    fs.mkdirSync(path.join(tmpDir, ".pi", "pi-guard"), { recursive: true });
+    fs.mkdirSync(path.join(tmpDir, ".pi", "pi-tools-bouncer"), { recursive: true });
+    fs.mkdirSync(path.join(tmpDir, ".pi", "agent", "memory", ".recovery"), { recursive: true });
+
+    fs.writeFileSync(
+      path.join(tmpDir, ".pi", "pi-lens", "audit.json"),
+      JSON.stringify({
+        systemAnatomy: { sections: [{ name: "Ambient Memory (## Memory)", sharePct: 24.5 }] },
+        wireTools: { count: 4, names: ["read", "edit", "bash", "codemode"], totalBytes: 2400, estTokens: 600 },
+      }),
+    );
+    fs.writeFileSync(
+      path.join(tmpDir, ".pi", "pi-lens", "history.jsonl"),
+      JSON.stringify({ ts: nowIso, sessionId: "s1", cacheHitPct: 94, sysBytes: 38000, prefixMutated: false, bloatFlags: 0, ambientMemSharePct: 24.5 }) + "\n",
+    );
+    fs.writeFileSync(
+      path.join(tmpDir, ".pi", "pi-guard", "events.jsonl"),
+      JSON.stringify({ ts: nowIso, sessionId: "s1", rule: "codemode_json_compaction", outcome: "compacted", savedBytes: 5000, metrics: { budgetUtilPct: 88 } }) + "\n",
+    );
+    fs.writeFileSync(
+      path.join(tmpDir, ".pi", "pi-tools-bouncer", "status.json"),
+      JSON.stringify({ ts: nowIso, sessionId: "s1", excludedConfigured: ["memory_status", "ctx_doctor"], strippedTools: ["memory_status"], activeToolCount: 4 }),
+    );
+    fs.writeFileSync(
+      path.join(tmpDir, ".pi", "agent", "memory", ".recovery", "telemetry.json"),
+      JSON.stringify({ version: 1, retrievalStats: { totalTurns: 10, hits: 9, misses: 1, timeouts: 0, dailyBuckets: { [today]: { turns: 10, hits: 9, timeouts: 0 } } } }),
+    );
+
+    const settings = { packages: ["pi-tools-bouncer", "pi-lens", "pi-memory", "pi-guard", "pi-doctor"] };
+    const bouncer = { exclude: ["memory_status", "ctx_doctor"] };
+    const items = checkEcosystemSynergy(tmpDir, settings, bouncer, 7);
+
+    assert.equal(items.find((i) => i.id === "synergy-guard-lens-compaction")?.status, "PASS");
+    assert.equal(items.find((i) => i.id === "synergy-memory-lens-cache")?.status, "PASS");
+    assert.equal(items.find((i) => i.id === "synergy-bouncer-lens-wire")?.status, "PASS");
+    assert.equal(items.find((i) => i.id === "synergy-guard-hotspots")?.status, "PASS");
+    assert.equal(items.find((i) => i.id === "synergy-ecosystem-wiring")?.status, "PASS");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("checkEcosystemSynergy catches over-crushed compaction (S1), memory cache-bust (S2), wire leak (S3), chronic hotspot (S4), and context-mode conflict (S5)", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-doc-syn-bad-"));
+  try {
+    const nowIso = new Date().toISOString();
+    fs.mkdirSync(path.join(tmpDir, ".pi", "pi-lens"), { recursive: true });
+    fs.mkdirSync(path.join(tmpDir, ".pi", "pi-guard"), { recursive: true });
+
+    fs.writeFileSync(
+      path.join(tmpDir, ".pi", "pi-lens", "audit.json"),
+      JSON.stringify({
+        systemAnatomy: { sections: [{ name: "Ambient Memory (## Memory)", sharePct: 41.2 }] },
+        wireTools: { count: 3, names: ["read", "memory_status", "codemode"], totalBytes: 3000, estTokens: 750 },
+      }),
+    );
+    fs.writeFileSync(
+      path.join(tmpDir, ".pi", "pi-lens", "history.jsonl"),
+      JSON.stringify({ ts: nowIso, sessionId: "s2", cacheHitPct: 45, sysBytes: 50000, prefixMutated: true, mutatedSections: ["Ambient Memory (## Memory)"], bloatFlags: 3 }) + "\n",
+    );
+    const guardLines = [
+      JSON.stringify({ ts: nowIso, sessionId: "s2", rule: "codemode_json_compaction", outcome: "compacted", metrics: { budgetUtilPct: 12 } }),
+      JSON.stringify({ ts: nowIso, sessionId: "s2", rule: "codemode_json_compaction", outcome: "compacted", metrics: { budgetUtilPct: 18 } }),
+      JSON.stringify({ ts: nowIso, sessionId: "s2", rule: "codemode_json_compaction", outcome: "compacted", metrics: { budgetUtilPct: 15 } }),
+      JSON.stringify({ ts: nowIso, sessionId: "s2", rule: "codemode_compaction_followup", outcome: "compaction_reread" }),
+      JSON.stringify({ ts: nowIso, sessionId: "s2", rule: "settle_evidence", outcome: "challenge_unresolved" }),
+    ];
+    fs.writeFileSync(path.join(tmpDir, ".pi", "pi-guard", "events.jsonl"), guardLines.join("\n") + "\n");
+
+    const settings = { packages: ["pi-lens", "pi-guard", "pi-context-mode"] };
+    const bouncer = { exclude: ["memory_status"] };
+    const items = checkEcosystemSynergy(tmpDir, settings, bouncer, 7);
+
+    const s1 = items.find((i) => i.id === "synergy-guard-lens-compaction");
+    const s2 = items.find((i) => i.id === "synergy-memory-lens-cache");
+    const s3 = items.find((i) => i.id === "synergy-bouncer-lens-wire");
+    const s4 = items.find((i) => i.id === "synergy-guard-hotspots");
+    const s5 = items.find((i) => i.id === "synergy-ecosystem-wiring");
+
+    assert.equal(s1?.status, "WARN");
+    assert.ok(s1?.detail.includes("avg budget util: 15%"));
+    assert.equal(s2?.status, "WARN");
+    assert.ok(s2?.detail.includes("memory-attributed: 1"));
+    assert.equal(s3?.status, "FAIL");
+    assert.ok(s3?.detail.includes("LEAKED 1 bounced tool(s)"));
+    assert.equal(s4?.status, "WARN");
+    assert.ok(s4?.detail.includes("unresolved challenges: 1"));
+    assert.equal(s5?.status, "FAIL");
+    assert.ok(s5?.detail.includes("context-mode + pi-guard BOTH active"));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("isRetroOrAuditTool & S6 synergy-cold-start-bloat measure Turn-0 budget and catch direct retro/audit leaks", () => {
+  assert.equal(isRetroOrAuditTool("memory_status"), true);
+  assert.equal(isRetroOrAuditTool("session_retro"), true);
+  assert.equal(isRetroOrAuditTool("harness_audit"), true);
+  assert.equal(isRetroOrAuditTool("read"), false);
+  assert.equal(isRetroOrAuditTool("memory_write"), false);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-doc-s6-"));
+  try {
+    fs.mkdirSync(path.join(tmpDir, ".pi", "pi-lens"), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmpDir, ".pi", "pi-lens", "audit.json"),
+      JSON.stringify({
+        systemAnatomy: {
+          totalEstTokens: 9800,
+          sections: [{ name: "Ambient Memory (## Memory)", estTokens: 2800, sharePct: 28.5 }],
+        },
+        wireTools: { count: 4, names: ["read", "edit", "bash", "codemode"], totalBytes: 3200, estTokens: 800 },
+      }),
+    );
+
+    // 1. Clean progressive disclosure (retro tools deferred -> 0 leaks, PASS)
+    const cleanItems = checkEcosystemSynergy(tmpDir, {}, {}, 7, Date.now(), [
+      { name: "read", description: "read", exposure: "direct" },
+      { name: "memory_status", description: "status", exposure: "deferred" },
+      { name: "memory_forget", description: "forget", exposure: "deferred" },
+    ]);
+    const s6Clean = cleanItems.find((i) => i.id === "synergy-cold-start-bloat");
+    assert.equal(s6Clean?.status, "PASS");
+    assert.ok(s6Clean?.detail.includes("retro/audit direct leaks: 0"));
+    assert.ok(s6Clean?.detail.includes("progressive/deferred: 2"));
+
+    // 2. Retro tool leaking as direct -> WARN with progressive-disclosure fix
+    const leakyItems = checkEcosystemSynergy(tmpDir, {}, {}, 7, Date.now(), [
+      { name: "read", description: "read", exposure: "direct" },
+      { name: "harness_audit", description: "audit", exposure: "direct" },
+    ]);
+    const s6Leaky = leakyItems.find((i) => i.id === "synergy-cold-start-bloat");
+    assert.equal(s6Leaky?.status, "WARN");
+    assert.ok(s6Leaky?.detail.includes("retro/audit direct leaks: 1 (harness_audit)"));
+    assert.ok(s6Leaky?.fix?.includes('exposure: "deferred"'));
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

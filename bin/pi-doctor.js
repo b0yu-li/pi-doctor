@@ -15,7 +15,7 @@ const isJson = rawArgs.includes("--json");
 const cleanArgs = rawArgs.filter((a) => a !== "--json");
 
 const sub = (cleanArgs[0] || "").toLowerCase();
-const filter = ["tools", "context", "search", "memory", "auth", "skills", "telemetry"].includes(sub)
+const filter = ["tools", "context", "search", "memory", "auth", "skills", "telemetry", "synergy"].includes(sub)
   ? sub
   : undefined;
 

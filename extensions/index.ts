@@ -14,6 +14,8 @@
  *   /doctor tools    deep dive into tool schemas and bouncer exclusions
  *   /doctor context  audit AGENTS.md / CLAUDE.md size and bloat
  *   /doctor search   verify search tools and context-mode guardrails
+ *   /doctor telemetry unified 7-day telemetry summary
+ *   /doctor synergy  cross-extension synergy audit (pi-lens × pi-guard × pi-memory × pi-tools-bouncer)
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -40,7 +42,7 @@ export default function (pi: ExtensionAPI) {
 
       const report = runDoctorAudit(ctx.cwd || process.cwd(), declaredTools);
 
-      const filter = ["tools", "context", "search", "memory", "auth", "skills", "telemetry"].includes(sub)
+      const filter = ["tools", "context", "search", "memory", "auth", "skills", "telemetry", "synergy"].includes(sub)
         ? sub
         : undefined;
 
