@@ -390,3 +390,46 @@ test("isRetroOrAuditTool & S6 synergy-cold-start-bloat measure Turn-0 budget and
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("S7 synergy-codemode-health catches nested structuredContent corruption (FAIL) and compactor ceiling leaks (WARN)", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-doc-s7-"));
+  try {
+    const nowIso = new Date().toISOString();
+    fs.mkdirSync(path.join(tmpDir, ".pi", "pi-guard"), { recursive: true });
+
+    // 1. Ceiling leak only -> WARN
+    fs.writeFileSync(
+      path.join(tmpDir, ".pi", "pi-guard", "events.jsonl"),
+      JSON.stringify({
+        ts: nowIso,
+        sessionId: "s1",
+        rule: "codemode_severe_compaction",
+        outcome: "compacted",
+        metrics: { origTok: 32751, compTok: 4103, targetTok: 1300, budgetUtilPct: 100 },
+      }) + "\n",
+    );
+    const warnItems = checkEcosystemSynergy(tmpDir, {}, {}, 7);
+    const s7Warn = warnItems.find((i) => i.id === "synergy-codemode-health");
+    assert.equal(s7Warn?.status, "WARN");
+    assert.ok(s7Warn?.detail.includes("compactor ceiling leaks: 1/1"));
+
+    // 2. Add nested structuredContent corruption -> escalates to FAIL
+    fs.appendFileSync(
+      path.join(tmpDir, ".pi", "pi-guard", "events.jsonl"),
+      JSON.stringify({
+        ts: nowIso,
+        sessionId: "s1",
+        rule: "codemode_runtime_error",
+        outcome: "codemode_error",
+        metrics: { kind: "spill_json_corruption", spillCorruption: true },
+      }) + "\n",
+    );
+    const failItems = checkEcosystemSynergy(tmpDir, {}, {}, 7);
+    const s7Fail = failItems.find((i) => i.id === "synergy-codemode-health");
+    assert.equal(s7Fail?.status, "FAIL");
+    assert.ok(s7Fail?.detail.includes("structuredContent corruptions: 1"));
+    assert.ok(s7Fail?.fix?.includes("parentToolCallId"));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

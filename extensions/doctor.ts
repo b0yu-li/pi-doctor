@@ -1242,6 +1242,64 @@ export function checkEcosystemSynergy(
     });
   }
 
+  // S7: Codemode Runtime Health & Middleware Interference Audit
+  if (guardEvents.length > 0) {
+    const compacted = guardEvents.filter((e) => e.outcome === "compacted");
+    const ceilingLeaks = compacted.filter(
+      (e) =>
+        typeof e.metrics?.compTok === "number" &&
+        typeof e.metrics?.targetTok === "number" &&
+        e.metrics.targetTok > 0 &&
+        e.metrics.compTok > e.metrics.targetTok * 1.25,
+    );
+    const cmErrors = guardEvents.filter((e) => e.outcome === "codemode_error");
+    const spillCorruptions = cmErrors.filter((e) => e.metrics?.spillCorruption === true);
+    const errKinds = new Map<string, number>();
+    for (const e of cmErrors) {
+      const k = String(e.metrics?.kind || e.detail || "unknown");
+      errKinds.set(k, (errKinds.get(k) || 0) + 1);
+    }
+    const topErrStr = [...errKinds.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 3)
+      .map(([k, c]) => `${k}:${c}`)
+      .join(", ");
+
+    let s7Status: DiagnosticItem["status"] = "PASS";
+    const s7Fixes: string[] = [];
+    if (spillCorruptions.length > 0) {
+      s7Status = "FAIL";
+      s7Fixes.push(
+        `CRITICAL: ${spillCorruptions.length} codemode crash(es) indicate a tool_result hook corrupted nested bash structuredContent (e.g. spilled ⚠️ text or dropped { output, exit_code }) — skip tool_result output rewriting when event.parentToolCallId is set`,
+      );
+    }
+    if (ceilingLeaks.length > 0) {
+      if (s7Status !== "FAIL") s7Status = "WARN";
+      const worst = Math.max(...ceilingLeaks.map((e) => Number(e.metrics?.compTok) || 0));
+      s7Fixes.push(
+        `${ceilingLeaks.length} codemode compaction(s) escaped target ceiling (worst: ~${worst} tok) — enforce hard-ceiling fallback on deeply nested objects in pi-guard`,
+      );
+    }
+    if (cmErrors.length >= 8 && s7Status === "PASS") {
+      s7Status = "WARN";
+      s7Fixes.push(`Elevated codemode error volume (${cmErrors.length} in ${days}d: ${topErrStr}) — inspect failing script patterns`);
+    }
+
+    items.push({
+      id: "synergy-codemode-health",
+      category: "synergy",
+      title: `S7: Codemode Runtime Health & Interference (${days}d)`,
+      status: s7Status,
+      detail: `errors: ${cmErrors.length}${topErrStr ? ` (${topErrStr})` : ""} · structuredContent corruptions: ${spillCorruptions.length} · compactor ceiling leaks: ${ceilingLeaks.length}/${compacted.length}`,
+      fix: s7Fixes.length > 0 ? s7Fixes.join("; ") : undefined,
+      metrics: {
+        codemodeErrors: cmErrors.length,
+        spillCorruptions: spillCorruptions.length,
+        ceilingLeaks: ceilingLeaks.length,
+      },
+    });
+  }
+
   return items;
 }
 
