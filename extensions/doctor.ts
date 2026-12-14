@@ -765,14 +765,13 @@ export function checkEcosystemTelemetry(cwd: string, days = 7, nowMs = Date.now(
     const challenged = rows.filter((r) => r.outcome === "challenged").length;
     const resolved = rows.filter((r) => r.outcome === "challenge_resolved").length;
     const unresolved = rows.filter((r) => r.outcome === "challenge_unresolved").length;
-    const compacted = rows.filter((r) => r.outcome === "compacted").length;
-    const rereads = rows.filter((r) => r.outcome === "compaction_reread").length;
+    const cmErrors = rows.filter((r) => r.outcome === "codemode_error").length;
     items.push({
       id: "telemetry-pi-guard",
       category: "telemetry",
       title: `pi-guard Runtime Middleware (${days}d)`,
       status: unresolved > 0 ? "WARN" : "PASS",
-      detail: `${rows.length} intervention(s) · saved ${savedKb} KB ctx · compacted: ${compacted} (rereads: ${rereads}) · challenges: ${challenged} (resolved: ${resolved})${unresolved > 0 ? ` · unresolved: ${unresolved}` : ""} · workspace rules: ${hasWsRules ? "active" : "none"}`,
+      detail: `${rows.length} intervention(s) · saved ${savedKb} KB ctx${cmErrors > 0 ? ` · codemode errors: ${cmErrors}` : ""} · challenges: ${challenged} (resolved: ${resolved})${unresolved > 0 ? ` · unresolved: ${unresolved}` : ""} · workspace rules: ${hasWsRules ? "active" : "none"}`,
       fix: unresolved > 0 ? "Inspect .pi/pi-guard/events.jsonl for challenge_unresolved turns" : undefined,
     });
   } else if (hasWsRules) {
@@ -868,9 +867,14 @@ function detectInstalledFamily(settings: any): {
 }
 
 /**
- * Pillar 8: Cross-Extension Synergy Audit (S1–S6).
+ * Pillar 8: Cross-Extension Synergy Audit (Clear-domain S1–S5).
  * Joins read-only telemetry artifacts across pi-lens, pi-guard, pi-memory, and pi-tools-bouncer
- * without tight runtime coupling, catching failure modes invisible to any single extension.
+ * without tight runtime coupling:
+ * - S1: Runtime & Codemode Health (pi-guard × pi-lens)
+ * - S2: Memory Cache & Weight (pi-memory × pi-lens)
+ * - S3: Wire Bouncer Verification (pi-tools-bouncer × pi-lens)
+ * - S4: Turn-0 Cold-Start & Progressive Disclosure (all)
+ * - S5: Ecosystem Wiring, Chronic Hotspots & Hook Conflicts (all)
  */
 export function checkEcosystemSynergy(
   cwd: string,
@@ -900,67 +904,52 @@ export function checkEcosystemSynergy(
   const bouncerStatus = readJsonSafe(bouncerStatusPath);
   const memTel = memPath ? readJsonSafe(memPath) : null;
 
-  // S1: pi-guard × pi-lens — Compaction Quality vs. Re-Read Tax & Residual Bloat
+  // S1: pi-guard × pi-lens — Codemode & Tool Runtime Health (errors, structuredContent safety, true bloat)
   if (guardEvents.length > 0 || lensHistory.length > 0) {
-    const compacted = guardEvents.filter((e) => e.outcome === "compacted");
-    const rereads = guardEvents.filter((e) => e.outcome === "compaction_reread");
-    const spillReads = guardEvents.filter((e) => e.outcome === "compaction_spill_read");
-    const utilVals: number[] = [];
-    for (const e of compacted) {
-      if (typeof e.metrics?.budgetUtilPct === "number" && Number.isFinite(e.metrics.budgetUtilPct)) {
-        utilVals.push(e.metrics.budgetUtilPct);
-      } else if (typeof e.detail === "string") {
-        const m = e.detail.match(/budgetUtil=(\d+)%/);
-        if (m) utilVals.push(Number(m[1]));
-      }
+    const cmErrors = guardEvents.filter((e) => e.outcome === "codemode_error");
+    const spillCorruptions = cmErrors.filter((e) => e.metrics?.spillCorruption === true);
+    const errKinds = new Map<string, number>();
+    for (const e of cmErrors) {
+      const k = String(e.metrics?.kind || e.detail || "unknown");
+      errKinds.set(k, (errKinds.get(k) || 0) + 1);
     }
-    const avgBudgetUtil =
-      utilVals.length > 0 ? Math.round(utilVals.reduce((a, b) => a + b, 0) / utilVals.length) : null;
-    const reReadPct = compacted.length > 0 ? Number(((rereads.length / compacted.length) * 100).toFixed(1)) : 0;
+    const topErrStr = [...errKinds.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 3)
+      .map(([k, c]) => `${k}:${c}`)
+      .join(", ");
 
-    // Join pi-lens bloat rate across sessions where pi-guard also ran (fallback to all lens turns)
-    const guardSessions = new Set(guardEvents.map((e) => e.sessionId).filter(Boolean));
-    const overlappingLens =
-      guardSessions.size > 0
-        ? lensHistory.filter((r) => r.sessionId && guardSessions.has(r.sessionId))
-        : lensHistory;
-    const lensPool = overlappingLens.length > 0 ? overlappingLens : lensHistory;
-    const totalBloat = lensPool.reduce((sum, r) => sum + (Number(r.bloatFlags) || 0), 0);
-    const bloatPerTurn = lensPool.length > 0 ? Number((totalBloat / lensPool.length).toFixed(2)) : 0;
-
-    const overCrushed = avgBudgetUtil !== null && avgBudgetUtil < 40;
-    const highReReads = compacted.length >= 3 && reReadPct > 15;
-    const highResidualBloat = guardEvents.length > 0 && lensPool.length >= 10 && bloatPerTurn > 1.5;
+    const totalBloat = lensHistory.reduce((sum, r) => sum + (Number(r.bloatFlags) || 0), 0);
+    const bloatPerTurn = lensHistory.length > 0 ? Number((totalBloat / lensHistory.length).toFixed(2)) : 0;
 
     let status: DiagnosticItem["status"] = "PASS";
     const fixes: string[] = [];
-    if (overCrushed) {
-      status = "WARN";
-      fixes.push(`Avg compaction budget utilization is only ${avgBudgetUtil}% (<40%) — upgrade pi-guard water-filling compactor to stop over-crushing small keys`);
+    if (spillCorruptions.length > 0) {
+      status = "FAIL";
+      fixes.push(
+        `CRITICAL: ${spillCorruptions.length} codemode crash(es) indicate a tool_result hook corrupted nested bash structuredContent — skip output rewriting when event.parentToolCallId is set`,
+      );
     }
-    if (highReReads) {
-      status = "WARN";
-      fixes.push(`${reReadPct}% of compactions triggered immediate same-file re-reads — preserve more per-key budget or project smaller inside JS`);
+    if (cmErrors.length >= 10) {
+      if (status !== "FAIL") status = "WARN";
+      fixes.push(`Elevated codemode error volume (${cmErrors.length} in ${days}d: ${topErrStr}) — inspect failing script patterns`);
     }
-    if (highResidualBloat) {
-      status = "WARN";
-      fixes.push(`pi-lens still sees ${bloatPerTurn} bloatFlags/turn despite pi-guard — inspect top oversized read/codemode payloads in /lens`);
+    if (lensHistory.length >= 10 && bloatPerTurn > 1.5) {
+      if (status !== "FAIL") status = "WARN";
+      fixes.push(`pi-lens sees ${bloatPerTurn} runaway bloatFlags/turn — inspect top oversized (>6k tok) payloads in /lens`);
     }
 
-    const utilText = avgBudgetUtil !== null ? `${avgBudgetUtil}%` : "n/a (legacy events)";
     items.push({
-      id: "synergy-guard-lens-compaction",
+      id: "synergy-runtime-health",
       category: "synergy",
-      title: `S1: pi-guard × pi-lens Compaction Quality (${days}d)`,
+      title: `S1: pi-guard × pi-lens Runtime & Codemode Health (${days}d)`,
       status,
-      detail: `compactions: ${compacted.length} · avg budget util: ${utilText} · re-reads: ${rereads.length} (${reReadPct}%) · spill reads: ${spillReads.length} · lens bloat/turn: ${bloatPerTurn} (${lensPool.length}t)`,
+      detail: `codemode errors: ${cmErrors.length}${topErrStr ? ` (${topErrStr})` : ""} · structuredContent corruptions: ${spillCorruptions.length} · lens bloat/turn: ${bloatPerTurn} (${lensHistory.length}t)`,
       fix: fixes.length > 0 ? fixes.join("; ") : undefined,
       metrics: {
-        compactions: compacted.length,
-        rereads: rereads.length,
-        reReadPct,
+        codemodeErrors: cmErrors.length,
+        spillCorruptions: spillCorruptions.length,
         bloatPerTurn,
-        ...(avgBudgetUtil !== null ? { avgBudgetUtil } : {}),
       },
     });
   }
@@ -1067,93 +1056,7 @@ export function checkEcosystemSynergy(
     }
   }
 
-  // S4: pi-guard Chronic Rule Loops & Unresolved Challenges
-  if (guardEvents.length > 0) {
-    const ruleCounts = new Map<string, number>();
-    let unresolvedChallenges = 0;
-    for (const e of guardEvents) {
-      if (e.outcome === "challenge_unresolved") unresolvedChallenges++;
-      if (e.outcome === "compaction_spill_read") continue; // healthy readback, not a hotspot
-      const rule = String(e.rule || "unknown");
-      ruleCounts.set(rule, (ruleCounts.get(rule) || 0) + 1);
-    }
-    const sortedRules = [...ruleCounts.entries()].sort((a, b) => b[1] - a[1]);
-    const topHotspots = sortedRules
-      .slice(0, 3)
-      .map(([r, c]) => `${r}:${c}`)
-      .join(", ");
-    const topCount = sortedRules[0]?.[1] ?? 0;
-    const isChronic = topCount >= 20 || unresolvedChallenges > 0;
-
-    items.push({
-      id: "synergy-guard-hotspots",
-      category: "synergy",
-      title: `S4: pi-guard Chronic Hotspots (${days}d)`,
-      status: isChronic ? "WARN" : "PASS",
-      detail: `top rules: ${topHotspots || "none"} · unresolved challenges: ${unresolvedChallenges}`,
-      fix: isChronic
-        ? `Fix root cause of recurring rule '${sortedRules[0]?.[0]}' (${topCount}x in ${days}d) in AGENTS.md/tooling instead of relying on runtime interception`
-        : undefined,
-    });
-  }
-
-  // S5: All 5 Packages — Ecosystem Wiring, Freshness & Hook-Conflict Matrix
-  const { installed, hasContextMode } = detectInstalledFamily(settings);
-  const hasGuardInstalled = installed.includes("pi-guard") || existsSync(guardEventsPath);
-  const hasLensInstalled = installed.includes("pi-lens") || existsSync(lensHistoryPath) || existsSync(lensAuditPath);
-  const hasMemInstalled = installed.includes("pi-memory") || Boolean(memPath);
-  const hasBouncerInstalled = installed.includes("pi-tools-bouncer") || configuredExcludes.length > 0;
-
-  const conflicts: string[] = [];
-  if (hasContextMode && hasGuardInstalled) {
-    conflicts.push("context-mode + pi-guard BOTH active (double tool_result interception risk)");
-  }
-
-  const staleSignals: string[] = [];
-  if (hasLensInstalled && lensHistory.length > 0) {
-    if (hasMemInstalled && !memTel) {
-      staleSignals.push("pi-memory installed but no telemetry.json found");
-    }
-    if (hasBouncerInstalled && bouncerStatus && Date.parse(bouncerStatus.ts) < cutoffMs) {
-      staleSignals.push(`pi-tools-bouncer status.json stale (>${days}d)`);
-    }
-  } else if (hasLensInstalled && guardEvents.length > 0 && lensHistory.length === 0 && !lensAudit) {
-    staleSignals.push("pi-lens installed but emitted 0 captures while pi-guard is active");
-  }
-
-  const activeList = [
-    hasBouncerInstalled ? "pi-tools-bouncer" : null,
-    hasLensInstalled ? "pi-lens" : null,
-    hasMemInstalled ? "pi-memory" : null,
-    hasGuardInstalled ? "pi-guard" : null,
-    "pi-doctor",
-  ].filter(Boolean) as string[];
-
-  let s5Status: DiagnosticItem["status"] = "PASS";
-  if (conflicts.length > 0) s5Status = "FAIL";
-  else if (staleSignals.length > 0) s5Status = "WARN";
-  else if (hasGuardInstalled && !hasLensInstalled) s5Status = "INFO";
-
-  const detailParts = [`active suite (${activeList.length}/5): ${activeList.join(", ")}`];
-  if (conflicts.length > 0) detailParts.push(`CONFLICTS: ${conflicts.join("; ")}`);
-  if (staleSignals.length > 0) detailParts.push(`stale/silent: ${staleSignals.join("; ")}`);
-  if (hasGuardInstalled && !hasLensInstalled) detailParts.push("install pi-lens to unlock S1/S2/S3 wire cross-checks");
-
-  items.push({
-    id: "synergy-ecosystem-wiring",
-    category: "synergy",
-    title: "S5: pi-family Wiring, Freshness & Hook Conflicts",
-    status: s5Status,
-    detail: detailParts.join(" · "),
-    fix:
-      conflicts.length > 0
-        ? "Remove context-mode when using native codemode + pi-guard to prevent double output mangling"
-        : staleSignals.length > 0
-          ? "Check Pi extension load logs; restart session to verify hooks fire cleanly"
-          : undefined,
-  });
-
-  // S6: Turn-0 Cold-Start Context Budget & Progressive Disclosure Audit
+  // S4: Turn-0 Cold-Start Context Budget & Progressive Disclosure Audit
   const bouncerExcludeSet = new Set(configuredExcludes);
   const sysTotalTok =
     typeof lensAudit?.systemAnatomy?.totalEstTokens === "number"
@@ -1191,46 +1094,46 @@ export function checkEcosystemSynergy(
 
   if (sysTotalTok !== null || directToolTok !== null) {
     const coldStartTok = (sysTotalTok ?? 0) + (directToolTok ?? 0);
-    const s6Fixes: string[] = [];
+    const s4Fixes: string[] = [];
     if (retroDirectLeaks.length > 0) {
-      s6Fixes.push(
+      s4Fixes.push(
         `Move retro/audit tool(s) (${retroDirectLeaks.join(", ")}) to exposure: "deferred" (+ namespace) or /slash commands (0 Turn-0 tokens)`,
       );
     }
     if (ambientMemTok !== null && ambientMemTok > 4000) {
-      s6Fixes.push(
+      s4Fixes.push(
         `Ambient Memory injects ~${ambientMemTok.toLocaleString()} tok on Turn 0 (>4,000 tok) — migrate verbose MEMORY.md entries into knowledge/*.md dossiers`,
       );
     }
     if (coldStartTok > 16000) {
-      s6Fixes.push(
+      s4Fixes.push(
         `Total Turn-0 fixed tax (~${coldStartTok.toLocaleString()} tok) exceeds 16,000 tok target — move rarely used direct tools to exposure: "deferred" and trim system prompt layers`,
       );
     }
 
-    const s6Status: DiagnosticItem["status"] = s6Fixes.length > 0 ? "WARN" : "PASS";
-    const s6Parts = [
+    const s4Status: DiagnosticItem["status"] = s4Fixes.length > 0 ? "WARN" : "PASS";
+    const s4Parts = [
       `cold-start: ~${coldStartTok.toLocaleString()} tok`,
       `sys: ${sysTotalTok !== null ? `~${sysTotalTok.toLocaleString()} tok` : "n/a"}`,
       `direct tools: ${directToolCount !== null ? `${directToolCount}${directToolTok !== null ? ` (~${directToolTok.toLocaleString()} tok)` : ""}` : "n/a (run /doctor or capture pi-lens wireTools)"}`,
     ];
     if (ambientMemTok !== null) {
-      s6Parts.push(`ambient mem: ~${ambientMemTok.toLocaleString()} tok (${ambientMemShare ?? "?"}%)`);
+      s4Parts.push(`ambient mem: ~${ambientMemTok.toLocaleString()} tok (${ambientMemShare ?? "?"}%)`);
     }
     if (progressiveToolCount > 0) {
-      s6Parts.push(`progressive/deferred: ${progressiveToolCount}`);
+      s4Parts.push(`progressive/deferred: ${progressiveToolCount}`);
     }
-    s6Parts.push(
+    s4Parts.push(
       `retro/audit direct leaks: ${retroDirectLeaks.length}${retroDirectLeaks.length > 0 ? ` (${retroDirectLeaks.join(", ")})` : ""}`,
     );
 
     items.push({
       id: "synergy-cold-start-bloat",
       category: "synergy",
-      title: "S6: Turn-0 Cold-Start Budget & Progressive Disclosure",
-      status: s6Status,
-      detail: s6Parts.join(" · "),
-      fix: s6Fixes.length > 0 ? s6Fixes.join("; ") : undefined,
+      title: "S4: Turn-0 Cold-Start Budget & Progressive Disclosure",
+      status: s4Status,
+      detail: s4Parts.join(" · "),
+      fix: s4Fixes.length > 0 ? s4Fixes.join("; ") : undefined,
       metrics: {
         coldStartTok,
         ...(sysTotalTok !== null ? { sysTotalTok } : {}),
@@ -1242,63 +1145,88 @@ export function checkEcosystemSynergy(
     });
   }
 
-  // S7: Codemode Runtime Health & Middleware Interference Audit
-  if (guardEvents.length > 0) {
-    const compacted = guardEvents.filter((e) => e.outcome === "compacted");
-    const ceilingLeaks = compacted.filter(
-      (e) =>
-        typeof e.metrics?.compTok === "number" &&
-        typeof e.metrics?.targetTok === "number" &&
-        e.metrics.targetTok > 0 &&
-        e.metrics.compTok > e.metrics.targetTok * 1.25,
-    );
-    const cmErrors = guardEvents.filter((e) => e.outcome === "codemode_error");
-    const spillCorruptions = cmErrors.filter((e) => e.metrics?.spillCorruption === true);
-    const errKinds = new Map<string, number>();
-    for (const e of cmErrors) {
-      const k = String(e.metrics?.kind || e.detail || "unknown");
-      errKinds.set(k, (errKinds.get(k) || 0) + 1);
-    }
-    const topErrStr = [...errKinds.entries()]
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, 3)
-      .map(([k, c]) => `${k}:${c}`)
-      .join(", ");
+  // S5: All 5 Packages — Ecosystem Wiring, Chronic Hotspots & Hook-Conflict Matrix
+  const { installed, hasContextMode } = detectInstalledFamily(settings);
+  const hasGuardInstalled = installed.includes("pi-guard") || existsSync(guardEventsPath);
+  const hasLensInstalled = installed.includes("pi-lens") || existsSync(lensHistoryPath) || existsSync(lensAuditPath);
+  const hasMemInstalled = installed.includes("pi-memory") || Boolean(memPath);
+  const hasBouncerInstalled = installed.includes("pi-tools-bouncer") || configuredExcludes.length > 0;
 
-    let s7Status: DiagnosticItem["status"] = "PASS";
-    const s7Fixes: string[] = [];
-    if (spillCorruptions.length > 0) {
-      s7Status = "FAIL";
-      s7Fixes.push(
-        `CRITICAL: ${spillCorruptions.length} codemode crash(es) indicate a tool_result hook corrupted nested bash structuredContent (e.g. spilled ⚠️ text or dropped { output, exit_code }) — skip tool_result output rewriting when event.parentToolCallId is set`,
-      );
-    }
-    if (ceilingLeaks.length > 0) {
-      if (s7Status !== "FAIL") s7Status = "WARN";
-      const worst = Math.max(...ceilingLeaks.map((e) => Number(e.metrics?.compTok) || 0));
-      s7Fixes.push(
-        `${ceilingLeaks.length} codemode compaction(s) escaped target ceiling (worst: ~${worst} tok) — enforce hard-ceiling fallback on deeply nested objects in pi-guard`,
-      );
-    }
-    if (cmErrors.length >= 8 && s7Status === "PASS") {
-      s7Status = "WARN";
-      s7Fixes.push(`Elevated codemode error volume (${cmErrors.length} in ${days}d: ${topErrStr}) — inspect failing script patterns`);
-    }
-
-    items.push({
-      id: "synergy-codemode-health",
-      category: "synergy",
-      title: `S7: Codemode Runtime Health & Interference (${days}d)`,
-      status: s7Status,
-      detail: `errors: ${cmErrors.length}${topErrStr ? ` (${topErrStr})` : ""} · structuredContent corruptions: ${spillCorruptions.length} · compactor ceiling leaks: ${ceilingLeaks.length}/${compacted.length}`,
-      fix: s7Fixes.length > 0 ? s7Fixes.join("; ") : undefined,
-      metrics: {
-        codemodeErrors: cmErrors.length,
-        spillCorruptions: spillCorruptions.length,
-        ceilingLeaks: ceilingLeaks.length,
-      },
-    });
+  const conflicts: string[] = [];
+  if (hasContextMode && hasGuardInstalled) {
+    conflicts.push("context-mode + pi-guard BOTH active (double tool_result interception risk)");
   }
+
+  const staleSignals: string[] = [];
+  if (hasLensInstalled && lensHistory.length > 0) {
+    if (hasMemInstalled && !memTel) {
+      staleSignals.push("pi-memory installed but no telemetry.json found");
+    }
+    if (hasBouncerInstalled && bouncerStatus && Date.parse(bouncerStatus.ts) < cutoffMs) {
+      staleSignals.push(`pi-tools-bouncer status.json stale (>${days}d)`);
+    }
+  } else if (hasLensInstalled && guardEvents.length > 0 && lensHistory.length === 0 && !lensAudit) {
+    staleSignals.push("pi-lens installed but emitted 0 captures while pi-guard is active");
+  }
+
+  // Chronic rule hotspots & unresolved challenges
+  const ruleCounts = new Map<string, number>();
+  let unresolvedChallenges = 0;
+  for (const e of guardEvents) {
+    if (e.outcome === "challenge_unresolved") unresolvedChallenges++;
+    if (e.outcome === "compacted" || e.outcome === "compaction_reread" || e.outcome === "compaction_spill_read") continue;
+    const rule = String(e.rule || "unknown");
+    ruleCounts.set(rule, (ruleCounts.get(rule) || 0) + 1);
+  }
+  const sortedRules = [...ruleCounts.entries()].sort((a, b) => b[1] - a[1]);
+  const topHotspots = sortedRules
+    .slice(0, 3)
+    .map(([r, c]) => `${r}:${c}`)
+    .join(", ");
+  const topCount = sortedRules[0]?.[1] ?? 0;
+  const isChronic = topCount >= 25 || unresolvedChallenges > 0;
+
+  const activeList = [
+    hasBouncerInstalled ? "pi-tools-bouncer" : null,
+    hasLensInstalled ? "pi-lens" : null,
+    hasMemInstalled ? "pi-memory" : null,
+    hasGuardInstalled ? "pi-guard" : null,
+    "pi-doctor",
+  ].filter(Boolean) as string[];
+
+  let s5Status: DiagnosticItem["status"] = "PASS";
+  if (conflicts.length > 0) s5Status = "FAIL";
+  else if (staleSignals.length > 0 || isChronic) s5Status = "WARN";
+  else if (hasGuardInstalled && !hasLensInstalled) s5Status = "INFO";
+
+  const detailParts = [`active suite (${activeList.length}/5): ${activeList.join(", ")}`];
+  if (topHotspots) detailParts.push(`top guard rules: ${topHotspots}`);
+  if (unresolvedChallenges > 0) detailParts.push(`unresolved challenges: ${unresolvedChallenges}`);
+  if (conflicts.length > 0) detailParts.push(`CONFLICTS: ${conflicts.join("; ")}`);
+  if (staleSignals.length > 0) detailParts.push(`stale/silent: ${staleSignals.join("; ")}`);
+  if (hasGuardInstalled && !hasLensInstalled) detailParts.push("install pi-lens to unlock S1/S2/S3 wire cross-checks");
+
+  const s5Fixes: string[] = [];
+  if (conflicts.length > 0) {
+    s5Fixes.push("Remove context-mode when using native codemode + pi-guard to prevent double output mangling");
+  }
+  if (staleSignals.length > 0) {
+    s5Fixes.push("Check Pi extension load logs; restart session to verify hooks fire cleanly");
+  }
+  if (isChronic) {
+    s5Fixes.push(
+      `Address recurring guard rule '${sortedRules[0]?.[0]}' (${topCount}x in ${days}d) or ${unresolvedChallenges} unresolved challenge(s) upstream`,
+    );
+  }
+
+  items.push({
+    id: "synergy-ecosystem-wiring",
+    category: "synergy",
+    title: "S5: pi-family Wiring, Hotspots & Hook Conflicts",
+    status: s5Status,
+    detail: detailParts.join(" · "),
+    fix: s5Fixes.length > 0 ? s5Fixes.join("; ") : undefined,
+  });
 
   return items;
 }
